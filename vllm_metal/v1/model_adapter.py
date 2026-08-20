@@ -52,6 +52,18 @@ class MultimodalRuntimeAdapter(Protocol):
     model already in production.
     """
 
+    uses_mrope: bool
+    """Whether the model consumes multi-axis M-RoPE positions.
+
+    When True, the runner hands per-segment caller-built positions to
+    ``apply_packed_rope`` via ``ctx.segment_positions`` (Qwen-style
+    ``rotary_emb`` with a position-array slot).  When False (plain 1-D
+    rotary via the mlx_lm ``rope(x, offset=)`` API), mm segments stay on
+    the int-offset arange path — the positions returned by
+    ``get_mrope_input_positions`` are only used for ``call_lm``'s
+    ``position_ids`` argument.
+    """
+
     requires_explicit_positions: bool
     """Whether text-only batches must also run the multimodal forward.
 
@@ -200,8 +212,11 @@ class ModelAdapter(Protocol):
         """Return per-layer sliding window sizes, or None for no enforcement."""
 
 
-# Models/configs that vLLM flags as multimodal but must be loaded via mlx_lm.
-# gemma4: mlx_vlm forward path produces garbled output vs mlx_lm.
+# Models/configs that vLLM flags as multimodal but load via mlx_lm by default.
+# gemma4: text-only serving stays on the mlx_lm loader in ``auto`` mode
+# (MTP spec-decode and existing deployments target it); vision is opt-in
+# via ``VLLM_METAL_MULTIMODAL_MODE=multimodal-native``, which loads the
+# mlx_vlm composite and routes through Gemma4MultimodalAdapter.
 _TEXT_BACKBONE_OVERRIDE_TYPES: frozenset[str] = frozenset({"gemma4"})
 # Qwen3.5/Qwen3.6 conditional-generation wrappers expose a multimodal config,
 # but vllm-metal only serves them in text-only mode. Their FP8 checkpoints ship
@@ -226,6 +241,10 @@ _PADDLEOCR_VL_MODEL_TYPES: frozenset[str] = frozenset({"paddleocr_vl"})
 _PADDLEOCR_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {"PaddleOCRVLForConditionalGeneration"}
 )
+_GEMMA4_MM_MODEL_TYPES: frozenset[str] = frozenset({"gemma4"})
+_GEMMA4_MM_ARCHITECTURES: frozenset[str] = frozenset(
+    {"Gemma4ForConditionalGeneration"}
+)
 
 
 class DefaultModelAdapter(ModelAdapter):
@@ -239,8 +258,11 @@ class DefaultModelAdapter(ModelAdapter):
     def _matches_auto_text_backbone_override(self, hf_config: Any) -> bool:
         """Return True for known multimodal checkpoints that need mlx_lm.
 
-        Gemma4: mlx_vlm forward currently produces garbled output; remove this
-        override once mlx_vlm Gemma4 parity is fixed upstream.
+        Gemma4: text-only serving keeps the mlx_lm loader in ``auto`` mode;
+        ``multimodal-native`` opts into the mlx_vlm composite with the
+        Gemma4 multimodal adapter.  (The original reason for this override —
+        mlx_vlm Gemma4 forward producing garbled output — is fixed as of
+        mlx-vlm 0.6.3.)
 
         Qwen3.5/Qwen3.6 conditional-generation wrappers: these configs are
         marked multimodal even when served text-only, and both quantized
@@ -572,6 +594,16 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             return cast(
                 MultimodalRuntimeAdapter,
                 PaddleOCRVLMultimodalAdapter.from_loaded_model(model),
+            )
+
+        if model_type in _GEMMA4_MM_MODEL_TYPES or any(
+            arch in _GEMMA4_MM_ARCHITECTURES for arch in architectures
+        ):
+            from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter
+
+            return cast(
+                MultimodalRuntimeAdapter,
+                Gemma4MultimodalAdapter.from_loaded_model(model),
             )
 
         return None

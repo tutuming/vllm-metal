@@ -46,6 +46,7 @@ Native multimodal support currently targets image-only vision-language requests 
 | --- | --- | --- | --- | --- |
 | Qwen3-VL | 🔵 | native multimodal paged generation | image input, no video | `mlx-community/Qwen3-VL-4B-Instruct-4bit` |
 | PaddleOCR-VL | 🔵 | native multimodal paged generation | image input, no video | `PaddlePaddle/PaddleOCR-VL-1.6` |
+| Gemma 4 | 🔵 | native multimodal paged generation (`VLLM_METAL_MULTIMODAL_MODE=multimodal-native`) | image input, no audio/video | `mlx-community/gemma-4-E4B-it-4bit` |
 
 ## Text-Only Language Models
 

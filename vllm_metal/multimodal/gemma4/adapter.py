@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Gemma4 multimodal adapter for vLLM Metal."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import mlx.core as mx
+import torch
+from vllm.multimodal.inputs import MultiModalKwargsItem
+
+from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
+from vllm_metal.pytorch_backend.tensor_bridge import torch_to_mlx
+
+
+@dataclass(frozen=True)
+class Gemma4VisionEncodeResult:
+    """Vision tower output for one Gemma4 multimodal feature."""
+
+    hidden_states: mx.array
+    deepstack_visual_embeds: None = None
+
+
+class Gemma4MultimodalAdapter:
+    """Model-owned multimodal helpers for the Gemma4 execution path."""
+
+    forward_ready: bool = True
+    """Runner gate for the multimodal forward path; False forces the runner
+    to reject mm requests rather than invoke an incomplete adapter."""
+
+    uses_mrope: bool = False
+    """Gemma4 uses plain 1-D rotary positions (mlx_lm ``rope(x, offset=)``
+    API); mm segments stay on the paged context's int-offset arange path."""
+
+    requires_explicit_positions: bool = False
+    """Gemma4 attention derives rotary offsets from the paged context /
+    cache offsets, not from model-level position state; text-only batches
+    stay on the plain text path."""
+
+    def __init__(
+        self,
+        *,
+        vision_tower: Any | None = None,
+        embed_vision: Any | None = None,
+        language_model: Any | None = None,
+        embed_tokens_fn: Callable[[Any], Any] | None = None,
+        embed_scale: float | None = None,
+        image_token_id: int | None = None,
+        audio_token_id: int | None = None,
+        video_token_id: int | None = None,
+    ) -> None:
+        self._vision_tower = vision_tower
+        self._embed_vision = embed_vision
+        self._language_model = language_model
+        self._embed_tokens_fn = embed_tokens_fn
+        self._embed_scale = embed_scale
+        self._image_token_id = image_token_id
+        self._audio_token_id = audio_token_id
+        self._video_token_id = video_token_id
+
+    @classmethod
+    def from_loaded_model(cls, model: Any) -> Gemma4MultimodalAdapter:
+        """Create an adapter from an mlx-vlm Gemma4 composite."""
+        vision_tower = model.vision_tower
+        embed_vision = model.embed_vision
+        language_model = model.language_model
+        embed_tokens_fn = cls._resolve_embed_tokens(language_model)
+        # Gemma scales input embeddings by sqrt(hidden_size); mlx_vlm keeps
+        # the factor on the text backbone rather than inside embed_tokens,
+        # so the adapter must apply it to match get_input_embeddings.
+        embed_scale = float(language_model.model.embed_scale)
+        config = model.config
+        return cls(
+            vision_tower=vision_tower,
+            embed_vision=embed_vision,
+            language_model=language_model,
+            embed_tokens_fn=embed_tokens_fn,
+            embed_scale=embed_scale,
+            image_token_id=getattr(config, "image_token_id", None),
+            audio_token_id=getattr(config, "audio_token_id", None),
+            video_token_id=getattr(config, "video_token_id", None),
+        )
+
+    @staticmethod
+    def _resolve_embed_tokens(language_model: Any) -> Callable[[Any], Any]:
+        """Return ``language_model.model.embed_tokens`` or raise.
+
+        Resolving at load time turns any rename/restructure into a clear
+        init-time error instead of an attribute-error mid-forward.
+        """
+        inner = getattr(language_model, "model", None)
+        if inner is None:
+            raise RuntimeError(
+                "language_model.model attribute missing; mlx_vlm version "
+                "drift detected. Expected the Gemma4 text backbone."
+            )
+        embed_tokens = getattr(inner, "embed_tokens", None)
+        if embed_tokens is None or not callable(embed_tokens):
+            raise RuntimeError(
+                "language_model.model.embed_tokens missing or not callable; "
+                "mlx_vlm version drift detected."
+            )
+        return embed_tokens
+
+    def text_model(self) -> Any:
+        return self._language_model
+
+    def embed_tokens(self, input_ids: mx.array) -> mx.array:
+        if self._embed_tokens_fn is None or self._embed_scale is None:
+            raise RuntimeError(
+                "embed_tokens_fn not resolved; construct via "
+                "Gemma4MultimodalAdapter.from_loaded_model."
+            )
+        return self._embed_tokens_fn(input_ids) * self._embed_scale
+
+    def encode_multimodal(
+        self,
+        features: list[MultiModalFeatureSpec],
+    ) -> list[Gemma4VisionEncodeResult]:
+        """Encode pre-patchified image features into LM hidden space.
+
+        vLLM's Gemma4 processor emits ``pixel_values`` already patchified
+        as ``(patches, patch_size**2 * 3)`` in ``[0, 1]`` plus per-patch
+        ``pixel_position_ids`` (``(-1, -1)`` on padding rows), so the
+        mlx-vlm ``VisionModel.__call__`` — which expects raw ``(B, 3, H,
+        W)`` images and patchifies internally — cannot be reused whole.
+        This mirrors upstream vLLM's ``Gemma4 _process_image_input``
+        stage by stage against the mlx-vlm tower's submodules:
+        rescale + ``input_proj`` + position embeddings → encoder →
+        pooler (strip padding) → ``embed_vision``.
+        """
+        if self._vision_tower is None or self._embed_vision is None:
+            raise RuntimeError(
+                "vision tower not loaded; encode_multimodal unavailable. "
+                "Construct via Gemma4MultimodalAdapter.from_loaded_model."
+            )
+
+        outputs: list[Gemma4VisionEncodeResult] = []
+        for feature in features:
+            if feature.modality != "image":
+                raise NotImplementedError(
+                    f"Feature {feature.identifier!r}: encode_multimodal "
+                    "currently supports image features only; got "
+                    f"modality={feature.modality!r}."
+                )
+            if feature.data is None:
+                raise ValueError(
+                    f"Feature {feature.identifier!r}: feature.data is "
+                    "required for vision encoding."
+                )
+
+            pixel_values = self._feature_array(feature, "pixel_values", ndim=2)
+            position_ids = self._feature_array(
+                feature, "pixel_position_ids", ndim=2
+            ).astype(mx.int32)
+            if pixel_values.shape[0] != position_ids.shape[0]:
+                raise ValueError(
+                    f"Feature {feature.identifier!r}: pixel_values has "
+                    f"{pixel_values.shape[0]} patches but pixel_position_ids "
+                    f"has {position_ids.shape[0]}."
+                )
+
+            hidden_states = self._encode_image(pixel_values, position_ids)
+
+            num_embeds = feature.mm_position.get_num_embeds()
+            if int(hidden_states.shape[0]) != num_embeds:
+                raise ValueError(
+                    f"Feature {feature.identifier!r}: vision tower produced "
+                    f"{int(hidden_states.shape[0])} embeddings, but "
+                    f"mm_position.get_num_embeds()={num_embeds}."
+                )
+            outputs.append(Gemma4VisionEncodeResult(hidden_states=hidden_states))
+
+        return outputs
+
+    def _encode_image(
+        self, pixel_values: mx.array, position_ids: mx.array
+    ) -> mx.array:
+        """Run one patchified image through the tower; return (tokens, hidden).
+
+        Follows ``transformers`` ``Gemma4VisionPatchEmbedder.forward``
+        (rescale ``2 * (x - 0.5)`` happens inside the embedder, so the
+        processor output is plain ``[0, 1]``) and upstream vLLM's
+        ``_process_image_input`` (dynamic ``output_length = patches //
+        pooling_kernel_size**2``, padding stripped via the pooler's valid
+        mask).
+        """
+        tower = self._vision_tower
+        embedder = tower.patch_embedder
+        weight_dtype = embedder.input_proj.weight.dtype
+
+        patches = position_ids.shape[0]
+        pv = pixel_values[None]  # (1, patches, patch_pixels)
+        pos = position_ids[None]  # (1, patches, 2)
+        padding = mx.all(pos == -1, axis=-1)  # (1, patches)
+
+        # Patch embedding: rescale + linear + additive position embeddings.
+        # ``_position_embeddings`` one-hots the raw positions, so clamp the
+        # ``-1`` padding rows first; the same helper zeroes them afterward.
+        hidden = embedder.input_proj(
+            (2.0 * (pv - 0.5)).astype(weight_dtype)
+        ) + embedder._position_embeddings(mx.maximum(pos, 0), padding)
+
+        # Bidirectional attention over valid patches; same -1e4 fill as
+        # ``VisionModel.__call__`` (padded query rows must not become
+        # all ``-inf``).
+        valid = ~padding
+        attn_mask = mx.expand_dims(valid, 1) * mx.expand_dims(valid, 2)
+        mask_fill = mx.array(-1e4, dtype=hidden.dtype)
+        attn_mask = mx.where(
+            attn_mask, mx.array(0.0, dtype=hidden.dtype), mask_fill
+        )[:, None]
+
+        hidden = tower.encoder(hidden, pos, attn_mask)
+
+        output_length = patches // tower.pooling_kernel_size**2
+        pooled, valid_mask = tower.pooler(
+            hidden, pos, padding, output_length=output_length
+        )
+        # With ``output_length = patches // kernel**2`` the pooler always
+        # takes its averaging path (the pass-through branch needs
+        # ``patches == output_length``, impossible for kernel > 1), whose
+        # returned mask is True on valid pooled rows.
+        n_valid = int(valid_mask[0].astype(mx.int32).sum().item())
+        pooled = pooled[:, :n_valid]
+
+        if getattr(tower.config, "standardize", False):
+            pooled = (pooled - tower.std_bias) * tower.std_scale
+
+        return self._embed_vision(pooled)[0]
+
+    def _feature_array(
+        self, feature: MultiModalFeatureSpec, key: str, *, ndim: int
+    ) -> mx.array:
+        """Fetch a per-feature tensor as MLX, squeezing a leading batch axis."""
+        value = self._as_mlx(self._feature_value(feature.data, key))
+        if len(value.shape) == ndim + 1 and value.shape[0] == 1:
+            value = value[0]
+        if len(value.shape) != ndim:
+            raise ValueError(
+                f"Feature {feature.identifier!r}: {key} must be {ndim}-D "
+                f"(optionally with a leading batch axis); got {value.shape}."
+            )
+        return value
+
+    def get_mrope_input_positions(
+        self,
+        input_tokens: list[int],
+        mm_features: list[MultiModalFeatureSpec],
+    ) -> tuple[mx.array, int]:
+        """Return ``((3, 1, seq_len) int32 positions, mrope_position_delta)``.
+
+        Gemma4 uses plain 1-D rotary positions (no Qwen-style mRoPE); the
+        contract's 3-axis shape is satisfied by replicating the 1-D arange
+        with a zero delta.
+        """
+        del mm_features
+        seq_len = len(input_tokens)
+        if not seq_len:
+            return mx.zeros((3, 1, 0), dtype=mx.int32), 0
+        positions = mx.arange(seq_len, dtype=mx.int32)
+        return mx.broadcast_to(positions[None, None, :], (3, 1, seq_len)), 0
+
+    def call_lm(
+        self,
+        input_ids: mx.array,
+        inputs_embeds: mx.array,
+        cache: list[Any],
+        position_ids: mx.array,
+        *,
+        visual_pos_masks: Any | None = None,
+        deepstack_visual_embeds: Any | None = None,
+    ) -> Any:
+        """Invoke the Gemma4 language model with runner-built embeds.
+
+        Gemma4's LM takes no ``position_ids``; rotary offsets come from the
+        paged context.  ``per_layer_inputs`` (the Gemma3n-style PLE path on
+        2B/4B checkpoints) is recomputed here from ``input_ids``, which the
+        runner passes alongside the spliced embeds.
+        """
+        del visual_pos_masks, position_ids
+        if self._language_model is None:
+            raise RuntimeError(
+                "language_model not loaded; call_lm unavailable. "
+                "Construct via Gemma4MultimodalAdapter.from_loaded_model."
+            )
+        if deepstack_visual_embeds is not None:
+            raise RuntimeError(
+                "Gemma4 does not expose deepstack visual residuals."
+            )
+        return self._language_model(
+            None,
+            inputs_embeds=inputs_embeds,
+            cache=cache,
+            per_layer_inputs=self._per_layer_inputs(input_ids),
+        )
+
+    def _per_layer_inputs(self, input_ids: mx.array) -> mx.array | None:
+        """Compute PLE inputs from token ids, zeroing multimodal slots.
+
+        Mirrors ``mlx_vlm.Model.get_input_embeddings``: per-layer embeddings
+        are looked up for text tokens only; image/audio/video placeholder
+        ids map to row 0.  Returns None for checkpoints without PLE
+        (26B/31B), where the backbone skips the projection entirely.
+        """
+        backbone = self._language_model.model
+        if not getattr(backbone, "hidden_size_per_layer_input", 0):
+            return None
+        mm_mask = mx.zeros(input_ids.shape, dtype=mx.bool_)
+        for token_id in (
+            self._image_token_id,
+            self._audio_token_id,
+            self._video_token_id,
+        ):
+            if token_id is not None:
+                mm_mask = mm_mask | (input_ids == token_id)
+        tokens = mx.where(mm_mask, mx.zeros_like(input_ids), input_ids)
+        return backbone.get_per_layer_inputs(tokens)
+
+    @staticmethod
+    def _as_mlx(value: Any) -> Any:
+        if isinstance(value, torch.Tensor):
+            return torch_to_mlx(value)
+        return value
+
+    @staticmethod
+    def _feature_value(data: MultiModalKwargsItem, key: str) -> Any:
+        return data[key].data

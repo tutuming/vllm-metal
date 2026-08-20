@@ -1922,6 +1922,7 @@ class MetalModelRunner:
         """
         adapter = self._multimodal_adapter
         assert adapter is not None and adapter.forward_ready
+        uses_mrope = getattr(adapter, "uses_mrope", True)
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
 
@@ -1987,7 +1988,9 @@ class MetalModelRunner:
             seg_positions = mx.broadcast_to(
                 mx.array(offset_arr)[None, None, :], (3, 1, n)
             )
-            ctx_segment_positions.append(seg_positions if is_mm_decode else None)
+            ctx_segment_positions.append(
+                seg_positions if is_mm_decode and uses_mrope else None
+            )
             position_ids_parts.append(seg_positions)
             cursor += n
 
@@ -1996,7 +1999,10 @@ class MetalModelRunner:
             if pr.req_id in mm_request_meta:
                 full_positions, _delta, sorted_features = mm_request_meta[pr.req_id]
                 seg_positions = full_positions[:, :, pr.start_pos : pr.start_pos + n]
-                ctx_segment_positions.append(seg_positions)
+                # Non-M-RoPE models (uses_mrope=False) keep the int-offset
+                # arange path: their attention applies rope(x, offset=),
+                # which has no position-array slot.
+                ctx_segment_positions.append(seg_positions if uses_mrope else None)
                 position_ids_parts.append(seg_positions)
 
                 for feature in sorted_features:
@@ -2021,10 +2027,36 @@ class MetalModelRunner:
                         )
 
                     packed_start = cursor + chunk_local
-                    visual_pos_masks_np[packed_start : packed_start + length] = True
+                    is_embed = feature.mm_position.is_embed
+                    if is_embed is None:
+                        visual_pos_masks_np[
+                            packed_start : packed_start + length
+                        ] = True
+                        emb_start = feature_local
+                        emb_len = length
+                    else:
+                        # Placeholder ranges may interleave non-embed tokens
+                        # (Gemma4: BOI/EOI wrap the soft-token block); only
+                        # rows flagged by ``is_embed`` receive encoder
+                        # outputs, and encoder outputs carry one row per
+                        # flagged position.
+                        local_embed = np.asarray(is_embed, dtype=bool)[
+                            feature_local : feature_local + length
+                        ]
+                        emb_len = int(local_embed.sum())
+                        if emb_len == 0:
+                            continue
+                        visual_pos_masks_np[
+                            packed_start : packed_start + length
+                        ] = local_embed
+                        emb_start = int(
+                            np.count_nonzero(
+                                np.asarray(is_embed, dtype=bool)[:feature_local]
+                            )
+                        )
 
                     mm_embeds_parts.append(
-                        result.hidden_states[feature_local : feature_local + length]
+                        result.hidden_states[emb_start : emb_start + emb_len]
                     )
 
                     # Deepstack: same chunk-aware slice per layer.
@@ -2044,6 +2076,14 @@ class MetalModelRunner:
                     if not this_has:
                         continue
                     assert layers is not None
+                    if is_embed is not None:
+                        raise RuntimeError(
+                            f"Feature {feature.identifier!r}: deepstack "
+                            "residuals are not supported for placeholder "
+                            "ranges with partial ``is_embed`` masks; the "
+                            "per-layer slices below assume one residual row "
+                            "per placeholder position."
+                        )
                     if not deepstack_per_layer:
                         deepstack_per_layer = [
                             [layer[feature_local : feature_local + length]]

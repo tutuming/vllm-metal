@@ -27,6 +27,11 @@ class PaddleOCRVLMultimodalAdapter:
 
     forward_ready: bool = True
 
+    uses_mrope: bool = True
+    """PaddleOCR-VL consumes M-RoPE positions (``get_rope_index`` +
+    model-level position state); mm segments carry caller-built
+    positions."""
+
     requires_explicit_positions: bool = True
     """The LM precomputes (cos, sin) from model-level position state; the
     paged text path would re-derive positions from zero-offset caches
