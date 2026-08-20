@@ -220,13 +220,54 @@ class TestCapabilities:
 
     def test_from_loaded_model_missing_embed_tokens_raises(self) -> None:
         model = SimpleNamespace(
-            vision_tower=None,
-            embed_vision=None,
+            vision_tower=_RecordingTower(),
+            embed_vision=_RecordingEmbedVision(),
             language_model=SimpleNamespace(model=SimpleNamespace()),
             config=SimpleNamespace(),
         )
         with pytest.raises(RuntimeError, match="embed_tokens missing"):
             Gemma4MultimodalAdapter.from_loaded_model(model)
+
+
+class TestVisionTowerValidation:
+    """``_encode_image`` drives mlx_vlm tower internals (including the
+    private ``_position_embeddings``), so drift must surface at load time."""
+
+    def test_accepts_expected_tower(self) -> None:
+        Gemma4MultimodalAdapter._validate_vision_tower(_RecordingTower())
+
+    def test_rejects_text_backbone_without_tower(self) -> None:
+        with pytest.raises(RuntimeError, match="vision_tower missing"):
+            Gemma4MultimodalAdapter._validate_vision_tower(None)
+
+    @pytest.mark.parametrize(
+        ("path", "match"),
+        [
+            pytest.param(
+                "pooling_kernel_size", "pooling_kernel_size missing", id="scalar"
+            ),
+            pytest.param("pooler", "pooler missing", id="stage"),
+        ],
+    )
+    def test_rejects_missing_member(self, path: str, match: str) -> None:
+        tower = _RecordingTower()
+        setattr(tower, path, None)  # instance attr shadows the class member
+        with pytest.raises(RuntimeError, match=match):
+            Gemma4MultimodalAdapter._validate_vision_tower(tower)
+
+    def test_rejects_renamed_private_position_embeddings(self) -> None:
+        tower = _RecordingTower()
+        tower.patch_embedder = SimpleNamespace(
+            input_proj=tower.patch_embedder.input_proj
+        )
+        with pytest.raises(RuntimeError, match=r"_position_embeddings missing"):
+            Gemma4MultimodalAdapter._validate_vision_tower(tower)
+
+    def test_rejects_non_callable_stage(self) -> None:
+        tower = _RecordingTower()
+        tower.encoder = "not-callable"
+        with pytest.raises(RuntimeError, match="encoder is not callable"):
+            Gemma4MultimodalAdapter._validate_vision_tower(tower)
 
 
 class TestEmbedTokens:

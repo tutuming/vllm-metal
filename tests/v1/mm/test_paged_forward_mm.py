@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import pytest
+import torch
 from vllm.sampling_params import SamplingParams
 
 from tests.stub_runner import make_stub_runner
@@ -20,12 +21,22 @@ from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 
-def _feature(identifier: str, *, offset: int, length: int) -> MultiModalFeatureSpec:
+def _feature(
+    identifier: str,
+    *,
+    offset: int,
+    length: int,
+    is_embed: list[bool] | None = None,
+) -> MultiModalFeatureSpec:
     return MultiModalFeatureSpec(
         data=None,
         modality="image",
         identifier=identifier,
-        mm_position=PlaceholderRange(offset=offset, length=length),
+        mm_position=PlaceholderRange(
+            offset=offset,
+            length=length,
+            is_embed=None if is_embed is None else torch.tensor(is_embed),
+        ),
     )
 
 
@@ -34,6 +45,7 @@ class _MmAdapter:
 
     forward_ready = True
     requires_explicit_positions = False
+    uses_mrope = True
 
     def __init__(self, *, hidden_size: int = 4, vocab_size: int = 8) -> None:
         self.hidden_size = hidden_size
@@ -570,6 +582,281 @@ class TestMixedMmAndText:
         assert seg_positions[0].shape == (3, 1, 2)
         # text segment: None so attention falls back to int-offset arange.
         assert seg_positions[1] is None
+
+
+class TestPartialIsEmbedPlaceholders:
+    """Gemma4 wraps its soft-token block in BOI/EOI, so the placeholder
+    range is wider than the encoder output and ``is_embed`` says which
+    rows are real.  Splicing the full range would assign N encoder rows
+    to N+2 placeholders."""
+
+    def test_boi_eoi_rows_keep_text_embeds(self) -> None:
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        # Placeholder spans positions 1..4: BOI, soft, soft, EOI.
+        features = [
+            _feature(
+                "img-0",
+                offset=1,
+                length=4,
+                is_embed=[False, True, True, False],
+            )
+        ]
+        runner.encoder_cache.add_request("req-0", features)
+        # Encoder emits one row per flagged position — two, not four.
+        _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[
+                _mm_prefill(
+                    "req-0",
+                    token_ids=[10, 98, 99, 99, 97],
+                    prompt_len=5,
+                    start_pos=0,
+                    full_prompt=[10, 98, 99, 99, 97],
+                )
+            ],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+
+        call = adapter.call_lm_calls[0]
+        # Only the two flagged rows are visual; BOI/EOI stay text.
+        assert call["visual_pos_masks"].tolist() == [
+            [False, False, True, True, False]
+        ]
+        embeds = call["inputs_embeds"]
+        ones = mx.ones(adapter.hidden_size, dtype=mx.float32)
+        zeros = mx.zeros(adapter.hidden_size, dtype=mx.float32)
+        assert mx.allclose(embeds[0, 2], ones).item()
+        assert mx.allclose(embeds[0, 3], ones).item()
+        # BOI (index 1) and EOI (index 4) keep the text embedding.
+        assert mx.allclose(embeds[0, 1], zeros).item()
+        assert mx.allclose(embeds[0, 4], zeros).item()
+
+    def test_chunk_split_compacts_encoder_rows(self) -> None:
+        # Placeholder spans global 0..5 as BOI, s0, s1, s2, s3, EOI, and the
+        # encoder emits 4 rows.  This chunk covers global 3..5, i.e. feature
+        # local 3..5 = s2, s3, EOI → encoder rows 2..3, not 3..5.
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        features = [
+            _feature(
+                "img-0",
+                offset=0,
+                length=6,
+                is_embed=[False, True, True, True, True, False],
+            )
+        ]
+        runner.encoder_cache.add_request("req-0", features)
+        hidden = mx.array([[float(i + 10)] * adapter.hidden_size for i in range(4)])
+        _put_encode(runner, "img-0", hidden_states=hidden)
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[
+                _mm_prefill(
+                    "req-0",
+                    token_ids=[99, 99, 97],
+                    prompt_len=6,
+                    start_pos=3,
+                    full_prompt=[98, 99, 99, 99, 99, 97],
+                )
+            ],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+
+        call = adapter.call_lm_calls[0]
+        assert call["visual_pos_masks"].tolist() == [[True, True, False]]
+        embeds = call["inputs_embeds"]
+        for chunk_local, encoder_row in ((0, 2), (1, 3)):
+            expected = mx.full(
+                (adapter.hidden_size,), float(encoder_row + 10), dtype=mx.float32
+            )
+            assert mx.allclose(embeds[0, chunk_local], expected).item()
+
+    def test_chunk_without_flagged_rows_splices_nothing(self) -> None:
+        # A chunk holding only the trailing EOI must not consume an
+        # encoder row, and must leave the visual mask empty.
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        features = [
+            _feature(
+                "img-0", offset=0, length=3, is_embed=[True, True, False]
+            )
+        ]
+        runner.encoder_cache.add_request("req-0", features)
+        _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[
+                _mm_prefill(
+                    "req-0",
+                    token_ids=[97],
+                    prompt_len=3,
+                    start_pos=2,
+                    full_prompt=[99, 99, 97],
+                )
+            ],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+
+        call = adapter.call_lm_calls[0]
+        assert call["visual_pos_masks"].tolist() == [[False]]
+        assert mx.allclose(
+            call["inputs_embeds"][0, 0],
+            mx.zeros(adapter.hidden_size, dtype=mx.float32),
+        ).item()
+
+    def test_deepstack_with_partial_is_embed_is_rejected(self) -> None:
+        # The deepstack concat below slices one residual row per
+        # placeholder position; with a partial mask that count no longer
+        # matches, so the runner must refuse rather than mis-align.
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        features = [
+            _feature(
+                "img-0", offset=0, length=3, is_embed=[True, True, False]
+            )
+        ]
+        runner.encoder_cache.add_request("req-0", features)
+        _put_encode(
+            runner,
+            "img-0",
+            hidden_states=mx.ones((2, adapter.hidden_size)),
+            deepstack=[mx.ones((2, adapter.hidden_size))],
+        )
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+
+        with pytest.raises(RuntimeError, match="deepstack"):
+            runner._start_paged_forward(
+                batch=MagicMock(),
+                prefill_reqs=[
+                    _mm_prefill(
+                        "req-0",
+                        token_ids=[99, 99, 97],
+                        prompt_len=3,
+                        start_pos=0,
+                        full_prompt=[99, 99, 97],
+                    )
+                ],
+                decode_reqs=[],
+                scheduler_output=_scheduler_output(),
+            )
+
+
+class TestNonMropeAdapterSegmentPositions:
+    """``uses_mrope=False`` adapters (Gemma4) apply rope via the mlx_lm
+    ``rope(x, offset=)`` API, which has no position-array slot; handing
+    ``apply_packed_rope`` caller-built positions raises there."""
+
+    def test_mm_prefill_segment_positions_stay_none(self) -> None:
+        adapter = _MmAdapter()
+        adapter.uses_mrope = False
+        runner = _runner(adapter)
+        features = [_feature("img-0", offset=1, length=2)]
+        runner.encoder_cache.add_request("req-0", features)
+        _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+
+        captured: dict[str, Any] = {}
+        original_call_lm = adapter.call_lm
+
+        def capturing_call_lm(*args, **kwargs):
+            ctx = get_context()
+            captured["segment_positions"] = list(ctx.segment_positions)
+            return original_call_lm(*args, **kwargs)
+
+        adapter.call_lm = capturing_call_lm  # type: ignore[method-assign]
+
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[
+                _mm_prefill(
+                    "req-0",
+                    token_ids=[10, 99, 99],
+                    prompt_len=3,
+                    start_pos=0,
+                    full_prompt=[10, 99, 99],
+                )
+            ],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+
+        # mm segment stays on the int-offset arange path ...
+        assert captured["segment_positions"] == [None]
+        # ... while call_lm still receives the packed positions, so an
+        # adapter whose LM does take position_ids keeps working.
+        assert adapter.call_lm_calls[0]["position_ids"].shape == (3, 1, 3)
+
+    def test_mm_decode_segment_positions_stay_none(self) -> None:
+        adapter = _MmAdapter()
+        adapter.uses_mrope = False
+        runner = _runner(adapter)
+        state = RequestState(
+            token_ids=[10, 99, 99, 42],
+            prompt_len=3,
+            cache=[],
+            sampling_params=SamplingParams(),
+            mrope_position_delta=-2,
+        )
+        runner._request_states["req-0"] = state
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=(
+                PagedDecodeSegment(
+                    req_id="req-0",
+                    input_token_ids=(42,),
+                    start_row=0,
+                    num_query_tokens=1,
+                    draft_token_ids=(),
+                    cache_start_pos=3,
+                    block_ids=((0,),),
+                ),
+            )
+        )
+
+        captured: dict[str, Any] = {}
+        original_call_lm = adapter.call_lm
+
+        def capturing_call_lm(*args, **kwargs):
+            ctx = get_context()
+            captured["segment_positions"] = list(ctx.segment_positions)
+            return original_call_lm(*args, **kwargs)
+
+        adapter.call_lm = capturing_call_lm  # type: ignore[method-assign]
+
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[],
+            decode_reqs=[("req-0", state)],
+            scheduler_output=_scheduler_output(),
+        )
+
+        assert captured["segment_positions"] == [None]
+        # The packed positions still carry cache_start_pos + delta = 1.
+        assert adapter.call_lm_calls[0]["position_ids"].tolist() == [
+            [[1]],
+            [[1]],
+            [[1]],
+        ]
 
 
 class TestDeepstackPerChunkSlice:

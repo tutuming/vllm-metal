@@ -1922,7 +1922,7 @@ class MetalModelRunner:
         """
         adapter = self._multimodal_adapter
         assert adapter is not None and adapter.forward_ready
-        uses_mrope = getattr(adapter, "uses_mrope", True)
+        uses_mrope = adapter.uses_mrope
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
 
@@ -2032,31 +2032,31 @@ class MetalModelRunner:
                         visual_pos_masks_np[
                             packed_start : packed_start + length
                         ] = True
-                        emb_start = feature_local
-                        emb_len = length
+                        emb_start, emb_end = feature_local, feature_local + length
                     else:
                         # Placeholder ranges may interleave non-embed tokens
-                        # (Gemma4: BOI/EOI wrap the soft-token block); only
-                        # rows flagged by ``is_embed`` receive encoder
-                        # outputs, and encoder outputs carry one row per
-                        # flagged position.
-                        local_embed = np.asarray(is_embed, dtype=bool)[
-                            feature_local : feature_local + length
-                        ]
-                        emb_len = int(local_embed.sum())
-                        if emb_len == 0:
-                            continue
+                        # (Gemma4 wraps its soft-token block in BOI/EOI); only
+                        # ``is_embed`` rows receive encoder outputs, and the
+                        # encoder emits one row per flagged position.  Upstream's
+                        # ``get_embeds_indices_in_range`` maps the chunk-local
+                        # placeholder span onto that compacted row range.
+                        local_embed = np.asarray(
+                            is_embed[feature_local : feature_local + length],
+                            dtype=bool,
+                        )
+                        if not local_embed.any():
+                            continue  # chunk holds only non-embed placeholders
                         visual_pos_masks_np[
                             packed_start : packed_start + length
                         ] = local_embed
-                        emb_start = int(
-                            np.count_nonzero(
-                                np.asarray(is_embed, dtype=bool)[:feature_local]
+                        emb_start, emb_end = (
+                            feature.mm_position.get_embeds_indices_in_range(
+                                feature_local, feature_local + length
                             )
                         )
 
                     mm_embeds_parts.append(
-                        result.hidden_states[emb_start : emb_start + emb_len]
+                        result.hidden_states[emb_start:emb_end]
                     )
 
                     # Deepstack: same chunk-aware slice per layer.

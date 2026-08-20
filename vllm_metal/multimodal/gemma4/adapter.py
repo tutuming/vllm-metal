@@ -24,7 +24,20 @@ class Gemma4VisionEncodeResult:
 
 
 class Gemma4MultimodalAdapter:
-    """Model-owned multimodal helpers for the Gemma4 execution path."""
+    """Model-owned multimodal helpers for the Gemma4 execution path.
+
+    Known deviation — bidirectional image attention:
+        Gemma4 declares ``use_bidirectional_attention="vision"``, and both
+        transformers and upstream vLLM let tokens inside one image block
+        attend to each other on ``sliding_attention`` layers (vLLM carries
+        an ``mm_prefix_range`` in the attention metadata for exactly this).
+        The Metal paged path masks causally on every layer and has no slot
+        for a bidirectional prefix range, so image tokens here attend
+        causally.  Lifting this needs kernel-side support, not an adapter
+        change; image answers are unaffected in practice (verified on
+        classification, counting and EN/JP OCR prompts) but the logits are
+        not bit-identical to a bidirectional reference.
+    """
 
     forward_ready: bool = True
     """Runner gate for the multimodal forward path; False forces the runner
@@ -66,6 +79,7 @@ class Gemma4MultimodalAdapter:
         vision_tower = model.vision_tower
         embed_vision = model.embed_vision
         language_model = model.language_model
+        cls._validate_vision_tower(vision_tower)
         embed_tokens_fn = cls._resolve_embed_tokens(language_model)
         # Gemma scales input embeddings by sqrt(hidden_size); mlx_vlm keeps
         # the factor on the text backbone rather than inside embed_tokens,
@@ -82,6 +96,46 @@ class Gemma4MultimodalAdapter:
             audio_token_id=getattr(config, "audio_token_id", None),
             video_token_id=getattr(config, "video_token_id", None),
         )
+
+    # Vision-tower members driven directly by ``_encode_image``.  vLLM hands
+    # this adapter pre-patchified pixels, so the tower's own ``__call__``
+    # (which patchifies raw images itself) cannot be reused and the stages
+    # are invoked one by one — including ``_position_embeddings``, which is
+    # private to mlx_vlm.  Checking them at load time turns an upstream
+    # rename into a clear init-time error instead of an AttributeError
+    # mid-forward.
+    _REQUIRED_TOWER_MEMBERS: tuple[tuple[str, bool], ...] = (
+        ("patch_embedder.input_proj.weight", False),
+        ("patch_embedder._position_embeddings", True),
+        ("encoder", True),
+        ("pooler", True),
+        ("pooling_kernel_size", False),
+    )
+
+    @classmethod
+    def _validate_vision_tower(cls, vision_tower: Any) -> None:
+        """Fail loudly when the mlx_vlm vision tower drifts from expectations."""
+        if vision_tower is None:
+            raise RuntimeError(
+                "vision_tower missing on the loaded Gemma4 composite; the "
+                "multimodal adapter requires the mlx_vlm VLM model, not the "
+                "mlx_lm text backbone."
+            )
+        for path, must_be_callable in cls._REQUIRED_TOWER_MEMBERS:
+            member: Any = vision_tower
+            for attribute in path.split("."):
+                member = getattr(member, attribute, None)
+                if member is None:
+                    raise RuntimeError(
+                        f"vision_tower.{path} missing; mlx_vlm version drift "
+                        "detected. The Gemma4 adapter drives the tower stage "
+                        "by stage because vLLM supplies pre-patchified pixels."
+                    )
+            if must_be_callable and not callable(member):
+                raise RuntimeError(
+                    f"vision_tower.{path} is not callable; mlx_vlm version "
+                    "drift detected."
+                )
 
     @staticmethod
     def _resolve_embed_tokens(language_model: Any) -> Callable[[Any], Any]:
