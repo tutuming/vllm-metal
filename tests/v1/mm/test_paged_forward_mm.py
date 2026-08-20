@@ -632,9 +632,7 @@ class TestPartialIsEmbedPlaceholders:
 
         call = adapter.call_lm_calls[0]
         # Only the two flagged rows are visual; BOI/EOI stay text.
-        assert call["visual_pos_masks"].tolist() == [
-            [False, False, True, True, False]
-        ]
+        assert call["visual_pos_masks"].tolist() == [[False, False, True, True, False]]
         embeds = call["inputs_embeds"]
         ones = mx.ones(adapter.hidden_size, dtype=mx.float32)
         zeros = mx.zeros(adapter.hidden_size, dtype=mx.float32)
@@ -694,11 +692,7 @@ class TestPartialIsEmbedPlaceholders:
         # encoder row, and must leave the visual mask empty.
         adapter = _MmAdapter()
         runner = _runner(adapter)
-        features = [
-            _feature(
-                "img-0", offset=0, length=3, is_embed=[True, True, False]
-            )
-        ]
+        features = [_feature("img-0", offset=0, length=3, is_embed=[True, True, False])]
         runner.encoder_cache.add_request("req-0", features)
         _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
         runner._spec_decode_controller.build_decode_segments = MagicMock(
@@ -733,11 +727,7 @@ class TestPartialIsEmbedPlaceholders:
         # matches, so the runner must refuse rather than mis-align.
         adapter = _MmAdapter()
         runner = _runner(adapter)
-        features = [
-            _feature(
-                "img-0", offset=0, length=3, is_embed=[True, True, False]
-            )
-        ]
+        features = [_feature("img-0", offset=0, length=3, is_embed=[True, True, False])]
         runner.encoder_cache.add_request("req-0", features)
         _put_encode(
             runner,

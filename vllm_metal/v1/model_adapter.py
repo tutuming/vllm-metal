@@ -242,9 +242,7 @@ _PADDLEOCR_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {"PaddleOCRVLForConditionalGeneration"}
 )
 _GEMMA4_MM_MODEL_TYPES: frozenset[str] = frozenset({"gemma4"})
-_GEMMA4_MM_ARCHITECTURES: frozenset[str] = frozenset(
-    {"Gemma4ForConditionalGeneration"}
-)
+_GEMMA4_MM_ARCHITECTURES: frozenset[str] = frozenset({"Gemma4ForConditionalGeneration"})
 
 
 class DefaultModelAdapter(ModelAdapter):

@@ -292,9 +292,7 @@ class Gemma4MultimodalAdapter:
 
         return outputs
 
-    def _encode_image(
-        self, pixel_values: mx.array, position_ids: mx.array
-    ) -> mx.array:
+    def _encode_image(self, pixel_values: mx.array, position_ids: mx.array) -> mx.array:
         """Run one patchified image through the tower; return (tokens, hidden).
 
         Follows ``transformers`` ``Gemma4VisionPatchEmbedder.forward``
@@ -304,7 +302,11 @@ class Gemma4MultimodalAdapter:
         pooling_kernel_size**2``, padding stripped via the pooler's valid
         mask).
         """
+        # ``encode_multimodal`` rejects an unloaded tower before reaching
+        # here; bind locally so the optional members narrow.
         tower = self._vision_tower
+        embed_vision = self._embed_vision
+        assert tower is not None and embed_vision is not None
         embedder = tower.patch_embedder
         weight_dtype = embedder.input_proj.weight.dtype
 
@@ -326,9 +328,9 @@ class Gemma4MultimodalAdapter:
         valid = ~padding
         attn_mask = mx.expand_dims(valid, 1) * mx.expand_dims(valid, 2)
         mask_fill = mx.array(-1e4, dtype=hidden.dtype)
-        attn_mask = mx.where(
-            attn_mask, mx.array(0.0, dtype=hidden.dtype), mask_fill
-        )[:, None]
+        attn_mask = mx.where(attn_mask, mx.array(0.0, dtype=hidden.dtype), mask_fill)[
+            :, None
+        ]
 
         hidden = tower.encoder(hidden, pos, attn_mask)
 
@@ -346,7 +348,7 @@ class Gemma4MultimodalAdapter:
         if getattr(tower.config, "standardize", False):
             pooled = (pooled - tower.std_bias) * tower.std_scale
 
-        return self._embed_vision(pooled)[0]
+        return embed_vision(pooled)[0]
 
     def _feature_array(
         self, feature: MultiModalFeatureSpec, key: str, *, ndim: int
@@ -404,9 +406,7 @@ class Gemma4MultimodalAdapter:
                 "Construct via Gemma4MultimodalAdapter.from_loaded_model."
             )
         if deepstack_visual_embeds is not None:
-            raise RuntimeError(
-                "Gemma4 does not expose deepstack visual residuals."
-            )
+            raise RuntimeError("Gemma4 does not expose deepstack visual residuals.")
         return self._language_model(
             None,
             inputs_embeds=inputs_embeds,
@@ -422,7 +422,10 @@ class Gemma4MultimodalAdapter:
         ids map to row 0.  Returns None for checkpoints without PLE
         (26B/31B), where the backbone skips the projection entirely.
         """
-        backbone = self._language_model.model
+        # ``call_lm`` rejects an unloaded language model before reaching here.
+        language_model = self._language_model
+        assert language_model is not None
+        backbone = language_model.model
         if not getattr(backbone, "hidden_size_per_layer_input", 0):
             return None
         mm_mask = mx.zeros(input_ids.shape, dtype=mx.bool_)

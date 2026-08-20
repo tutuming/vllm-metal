@@ -2029,9 +2029,7 @@ class MetalModelRunner:
                     packed_start = cursor + chunk_local
                     is_embed = feature.mm_position.is_embed
                     if is_embed is None:
-                        visual_pos_masks_np[
-                            packed_start : packed_start + length
-                        ] = True
+                        visual_pos_masks_np[packed_start : packed_start + length] = True
                         emb_start, emb_end = feature_local, feature_local + length
                     else:
                         # Placeholder ranges may interleave non-embed tokens
@@ -2046,18 +2044,16 @@ class MetalModelRunner:
                         )
                         if not local_embed.any():
                             continue  # chunk holds only non-embed placeholders
-                        visual_pos_masks_np[
-                            packed_start : packed_start + length
-                        ] = local_embed
+                        visual_pos_masks_np[packed_start : packed_start + length] = (
+                            local_embed
+                        )
                         emb_start, emb_end = (
                             feature.mm_position.get_embeds_indices_in_range(
                                 feature_local, feature_local + length
                             )
                         )
 
-                    mm_embeds_parts.append(
-                        result.hidden_states[emb_start:emb_end]
-                    )
+                    mm_embeds_parts.append(result.hidden_states[emb_start:emb_end])
 
                     # Deepstack: same chunk-aware slice per layer.
                     layers = result.deepstack_visual_embeds

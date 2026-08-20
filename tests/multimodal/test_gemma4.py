@@ -123,9 +123,7 @@ class _RecordingTower:
         )
         assert output_length is not None
         limit = output_length if self._n_valid is None else self._n_valid
-        valid = mx.array(
-            [[i < limit for i in range(output_length)]], dtype=mx.bool_
-        )
+        valid = mx.array([[i < limit for i in range(output_length)]], dtype=mx.bool_)
         return mx.ones((1, output_length, _HIDDEN_SIZE), dtype=mx.float32), valid
 
 
@@ -367,9 +365,7 @@ class TestCallLm:
         (call,) = language_model.calls
         assert call["per_layer_inputs"] is not None
         (ple_tokens,) = language_model.ple_calls
-        assert ple_tokens.tolist() == [
-            [_TEXT_TOKEN_ID, 0, 0, 0, _TEXT_TOKEN_ID + 1]
-        ]
+        assert ple_tokens.tolist() == [[_TEXT_TOKEN_ID, 0, 0, 0, _TEXT_TOKEN_ID + 1]]
 
     def test_rejects_deepstack(self) -> None:
         adapter = _adapter()
