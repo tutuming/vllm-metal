@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -143,6 +144,60 @@ class Gemma4MultimodalAdapter:
                 raise RuntimeError(
                     f"vision_tower.{path} is not callable; mlx_vlm version "
                     "drift detected."
+                )
+        cls._validate_call_shapes(vision_tower)
+
+    @staticmethod
+    def _validate_call_shapes(vision_tower: Any) -> None:
+        """Check how the tower stages are called, not just that they exist.
+
+        ``_encode_image`` passes positions+padding positionally to
+        ``_position_embeddings`` and ``output_length`` by keyword to
+        ``pooler``; a signature change would otherwise surface as a
+        TypeError mid-forward (or, for a ``**kwargs`` catch-all, as a
+        silently ignored ``output_length``).
+        """
+        checks: tuple[tuple[str, Any, int, str | None], ...] = (
+            (
+                "patch_embedder._position_embeddings",
+                vision_tower.patch_embedder._position_embeddings,
+                2,
+                None,
+            ),
+            ("pooler", vision_tower.pooler, 3, "output_length"),
+        )
+        for path, member, min_positional, required_kwarg in checks:
+            try:
+                parameters = inspect.signature(member).parameters
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Cannot inspect vision_tower.{path} signature: {exc}"
+                ) from exc
+            positional = [
+                name
+                for name, param in parameters.items()
+                if param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_var_positional = any(
+                param.kind is inspect.Parameter.VAR_POSITIONAL
+                for param in parameters.values()
+            )
+            if len(positional) < min_positional and not has_var_positional:
+                raise RuntimeError(
+                    f"vision_tower.{path} takes {len(positional)} positional "
+                    f"arguments, expected at least {min_positional}; mlx_vlm "
+                    "version drift detected."
+                )
+            if required_kwarg is not None and required_kwarg not in parameters:
+                raise RuntimeError(
+                    f"vision_tower.{path} does not declare "
+                    f"{required_kwarg!r}; mlx_vlm version drift detected. "
+                    "A **kwargs catch-all would swallow it and pool to the "
+                    "wrong token count."
                 )
 
     @staticmethod

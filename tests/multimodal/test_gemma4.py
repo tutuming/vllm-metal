@@ -78,7 +78,8 @@ class _InputProj:
 class _RecordingTower:
     """Stub mirroring the mlx-vlm Gemma4 VisionModel submodule API."""
 
-    def __init__(self, *, n_valid: int = _OUTPUT_LENGTH) -> None:
+    def __init__(self, *, n_valid: int | None = None) -> None:
+        """``n_valid=None`` keeps every pooled row (no padding stripped)."""
         self.pooling_kernel_size = _POOLING_KERNEL_SIZE
         self.default_output_length = 280
         self.config = SimpleNamespace(standardize=False)
@@ -121,8 +122,9 @@ class _RecordingTower:
             }
         )
         assert output_length is not None
+        limit = output_length if self._n_valid is None else self._n_valid
         valid = mx.array(
-            [[i < self._n_valid for i in range(output_length)]], dtype=mx.bool_
+            [[i < limit for i in range(output_length)]], dtype=mx.bool_
         )
         return mx.ones((1, output_length, _HIDDEN_SIZE), dtype=mx.float32), valid
 
@@ -269,6 +271,37 @@ class TestVisionTowerValidation:
         with pytest.raises(RuntimeError, match="encoder is not callable"):
             Gemma4MultimodalAdapter._validate_vision_tower(tower)
 
+    def test_rejects_position_embeddings_with_fewer_arguments(self) -> None:
+        # ``_encode_image`` passes positions and padding positionally.
+        tower = _RecordingTower()
+        tower.patch_embedder = SimpleNamespace(
+            input_proj=tower.patch_embedder.input_proj,
+            _position_embeddings=lambda positions: positions,
+        )
+        with pytest.raises(RuntimeError, match="positional arguments"):
+            Gemma4MultimodalAdapter._validate_vision_tower(tower)
+
+    def test_rejects_pooler_that_swallows_output_length(self) -> None:
+        # A **kwargs catch-all would drop output_length and pool to the
+        # tower's default token count instead of this image's.
+        tower = _RecordingTower()
+        tower.pooler = lambda hidden, positions, padding, **kwargs: (
+            hidden,
+            padding,
+        )
+        with pytest.raises(RuntimeError, match="output_length"):
+            Gemma4MultimodalAdapter._validate_vision_tower(tower)
+
+    def test_accepts_var_positional_stage(self) -> None:
+        # ``*args`` forwarding wrappers are legitimate; only a genuinely
+        # narrower signature is drift.
+        tower = _RecordingTower()
+        tower.patch_embedder = SimpleNamespace(
+            input_proj=tower.patch_embedder.input_proj,
+            _position_embeddings=lambda *args: args[0],
+        )
+        Gemma4MultimodalAdapter._validate_vision_tower(tower)
+
 
 class TestEmbedTokens:
     def test_applies_embed_scale(self) -> None:
@@ -387,6 +420,44 @@ class TestEncodeMultimodal:
         assert padding[0].tolist()[-1] is True  # padding mask preserved
         # The encoder still sees the raw positions (with -1 rows).
         assert int(mx.min(tower.encoder_calls[0]["positions"]).item()) == -1
+
+    def test_encodes_each_feature_independently(self) -> None:
+        # Two images of different patch counts in one request: each must be
+        # encoded on its own, in order, with its own pooled row count.
+        tower = _RecordingTower()
+        adapter = _adapter(tower=tower, embed_vision=_RecordingEmbedVision())
+
+        big_patches = _NUM_PATCHES + _POOLING_KERNEL_SIZE**2  # one more pooled row
+        results = adapter.encode_multimodal(
+            [
+                _feature(offset=0),
+                _feature(
+                    offset=10,
+                    length=_OUTPUT_LENGTH + 1,
+                    num_patches=big_patches,
+                ),
+            ]
+        )
+
+        assert len(results) == 2
+        assert results[0].hidden_states.shape == (_OUTPUT_LENGTH, _HIDDEN_SIZE)
+        assert results[1].hidden_states.shape == (_OUTPUT_LENGTH + 1, _HIDDEN_SIZE)
+        # Per-feature output_length, not a shared constant.
+        assert [call["output_length"] for call in tower.pooler_calls] == [
+            _OUTPUT_LENGTH,
+            _OUTPUT_LENGTH + 1,
+        ]
+        # Each image goes through the tower once.
+        assert len(tower.encoder_calls) == 2
+
+    def test_never_reports_deepstack(self) -> None:
+        # Gemma4 has no deepstack residuals; the runner keys its per-layer
+        # concat off this field, so it must stay None.
+        adapter = _adapter(
+            tower=_RecordingTower(), embed_vision=_RecordingEmbedVision()
+        )
+        (result,) = adapter.encode_multimodal([_feature()])
+        assert result.deepstack_visual_embeds is None
 
     def test_batched_leading_axis_squeezed(self) -> None:
         tower = _RecordingTower()

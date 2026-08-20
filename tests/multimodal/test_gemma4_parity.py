@@ -86,12 +86,17 @@ def loaded():
     return model, processor
 
 
+def _dummy_image() -> Image.Image:
+    """Deterministic pixels so parity runs are reproducible."""
+    rng = np.random.default_rng(0)
+    return Image.fromarray((rng.random((192, 192, 3)) * 255).astype(np.uint8))
+
+
 def _build_image_inputs(model, processor):
     """Encode 'describe the image' + one deterministic dummy image."""
     from mlx_vlm.prompt_utils import apply_chat_template
 
-    rng = np.random.default_rng(0)
-    image = Image.fromarray((rng.random((192, 192, 3)) * 255).astype(np.uint8))
+    image = _dummy_image()
     prompt = apply_chat_template(
         processor, model.config, "describe the image", num_images=1
     )
@@ -264,6 +269,44 @@ def test_call_lm_logits_match_reference(loaded):
     assert abs_max < 5e-2, (
         f"logits abs_max {abs_max:.4g} exceeds 5e-2 (rel_max={rel_max:.4g})"
     )
+
+
+@pytest.mark.slow
+def test_processor_format_matches_transformers(loaded):
+    """Pin ``_to_vllm_processor_format`` to the real Gemma4 processor.
+
+    The adapter is fed by vLLM's processor, but this file reconstructs
+    that format from mlx-vlm's raw pixels so both paths see the same
+    image.  If the reconstruction were wrong, the parity tests would
+    compare one interpretation against another, so check it against
+    transformers' own processor — the class vLLM wraps.
+
+    ``Gemma4Processor`` is imported directly rather than through
+    ``AutoProcessor``: mlx-vlm registers its own gemma4 processor (which
+    returns raw images) into the auto registry at import time.
+    """
+    from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
+
+    model, processor = loaded
+    _, pixel_values = _build_image_inputs(model, processor)
+
+    reference = Gemma4Processor.from_pretrained(MODEL_ID)(
+        text=["<|image|> describe"], images=[_dummy_image()], return_tensors="np"
+    )
+    ref_pixels = np.asarray(reference["pixel_values"])[0]
+    # vLLM renames this field to ``pixel_position_ids``.
+    ref_positions = np.asarray(reference["image_position_ids"])[0]
+
+    pixels, positions = _to_vllm_processor_format(pixel_values, model.vision_tower)
+    got_pixels = pixels.numpy()
+    got_positions = positions.numpy()
+
+    assert got_pixels.shape == ref_pixels.shape
+    assert got_positions.shape == ref_positions.shape
+    assert (got_positions == ref_positions).all(), "patch position ids differ"
+    # Both processors rescale to [0, 1]; the two resize paths can disagree
+    # by a quantization step, so allow 2/255 rather than exact equality.
+    assert float(np.abs(got_pixels - ref_pixels).max()) <= 2 / 255
 
 
 @pytest.mark.slow

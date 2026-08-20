@@ -45,11 +45,17 @@ class _MmAdapter:
 
     forward_ready = True
     requires_explicit_positions = False
-    uses_mrope = True
 
-    def __init__(self, *, hidden_size: int = 4, vocab_size: int = 8) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_size: int = 4,
+        vocab_size: int = 8,
+        uses_mrope: bool = True,
+    ) -> None:
         self.hidden_size = hidden_size
         self.vocab_size = vocab_size
+        self.uses_mrope = uses_mrope
         self.call_lm_calls: list[dict[str, Any]] = []
         self.encode_calls: list[list[MultiModalFeatureSpec]] = []
         self._encode_outputs: dict[str, Qwen3VLVisionEncodeResult] = {}
@@ -766,8 +772,7 @@ class TestNonMropeAdapterSegmentPositions:
     ``apply_packed_rope`` caller-built positions raises there."""
 
     def test_mm_prefill_segment_positions_stay_none(self) -> None:
-        adapter = _MmAdapter()
-        adapter.uses_mrope = False
+        adapter = _MmAdapter(uses_mrope=False)
         runner = _runner(adapter)
         features = [_feature("img-0", offset=1, length=2)]
         runner.encoder_cache.add_request("req-0", features)
@@ -808,8 +813,7 @@ class TestNonMropeAdapterSegmentPositions:
         assert adapter.call_lm_calls[0]["position_ids"].shape == (3, 1, 3)
 
     def test_mm_decode_segment_positions_stay_none(self) -> None:
-        adapter = _MmAdapter()
-        adapter.uses_mrope = False
+        adapter = _MmAdapter(uses_mrope=False)
         runner = _runner(adapter)
         state = RequestState(
             token_ids=[10, 99, 99, 42],
