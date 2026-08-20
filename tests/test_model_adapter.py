@@ -8,6 +8,7 @@ import pytest
 
 import vllm_metal.envs as envs
 from vllm_metal.config import reset_config
+from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter
 from vllm_metal.multimodal.paddleocr_vl import PaddleOCRVLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1.model_adapter import (
@@ -565,6 +566,47 @@ class _Qwen35LanguageModelStub:
         return None
 
 
+class _Gemma4LanguageModelStub:
+    def __init__(self) -> None:
+        self.model = SimpleNamespace(
+            embed_tokens=lambda input_ids: input_ids,
+            embed_scale=1.0,
+            hidden_size_per_layer_input=0,
+        )
+
+    def __call__(
+        self,
+        inputs: object,
+        inputs_embeds: object | None = None,
+        cache: object | None = None,
+        per_layer_inputs: object | None = None,
+    ) -> None:
+        return None
+
+
+class _Gemma4VisionTowerStub:
+    """Minimal stand-in for the members the adapter validates at load time."""
+
+    def __init__(self) -> None:
+        self.pooling_kernel_size = 3
+        self.patch_embedder = SimpleNamespace(
+            input_proj=SimpleNamespace(weight=SimpleNamespace(dtype="float16")),
+            _position_embeddings=lambda positions, padding: positions,
+        )
+
+    def encoder(self, hidden: object, positions: object, mask: object) -> object:
+        return hidden
+
+    def pooler(
+        self,
+        hidden: object,
+        positions: object,
+        padding: object,
+        output_length: int | None = None,
+    ) -> object:
+        return hidden, padding
+
+
 class _PaddleOCRLanguageModelStub:
     def __init__(self) -> None:
         self.model = SimpleNamespace(embed_tokens=lambda input_ids: input_ids)
@@ -647,6 +689,59 @@ class TestBuildMultimodalAdapter:
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
 
         assert isinstance(adapter, PaddleOCRVLMultimodalAdapter)
+
+    def test_builds_gemma4_adapter_from_model_type(self) -> None:
+        language_model = _Gemma4LanguageModelStub()
+        model = SimpleNamespace(
+            config=SimpleNamespace(
+                image_token_id=1,
+                audio_token_id=2,
+                video_token_id=3,
+            ),
+            vision_tower=_Gemma4VisionTowerStub(),
+            embed_vision=lambda hidden: hidden,
+            language_model=language_model,
+        )
+        hf_config = SimpleNamespace(model_type="gemma4")
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Gemma4MultimodalAdapter)
+        assert adapter.text_model() is language_model
+
+    def test_builds_gemma4_adapter_from_architecture(self) -> None:
+        model = SimpleNamespace(
+            config=SimpleNamespace(image_token_id=1),
+            vision_tower=_Gemma4VisionTowerStub(),
+            embed_vision=lambda hidden: hidden,
+            language_model=_Gemma4LanguageModelStub(),
+        )
+        hf_config = SimpleNamespace(
+            model_type="custom",
+            architectures=["Gemma4ForConditionalGeneration"],
+        )
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Gemma4MultimodalAdapter)
+
+    def test_gemma4_unified_is_a_different_architecture(self) -> None:
+        """``gemma4_unified`` (Gemma 4 12B) must not claim this adapter.
+
+        It is a separate model type with its own mlx-vlm module, whose
+        composite exposes ``vision_embedder`` instead of the
+        ``vision_tower`` this adapter drives, so claiming it would fail at
+        load time.
+        """
+        model = SimpleNamespace(vision_embedder=object(), language_model=object())
+        hf_config = SimpleNamespace(
+            model_type="gemma4_unified",
+            architectures=["Gemma4UnifiedForConditionalGeneration"],
+        )
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert adapter is None
 
     def test_generic_vlm_has_no_model_owned_adapter(self) -> None:
         model = SimpleNamespace()
