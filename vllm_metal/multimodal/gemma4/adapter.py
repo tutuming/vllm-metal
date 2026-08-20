@@ -27,16 +27,24 @@ class Gemma4MultimodalAdapter:
     """Model-owned multimodal helpers for the Gemma4 execution path.
 
     Known deviation — bidirectional image attention:
-        Gemma4 declares ``use_bidirectional_attention="vision"``, and both
-        transformers and upstream vLLM let tokens inside one image block
-        attend to each other on ``sliding_attention`` layers (vLLM carries
-        an ``mm_prefix_range`` in the attention metadata for exactly this).
-        The Metal paged path masks causally on every layer and has no slot
-        for a bidirectional prefix range, so image tokens here attend
-        causally.  Lifting this needs kernel-side support, not an adapter
-        change; image answers are unaffected in practice (verified on
-        classification, counting and EN/JP OCR prompts) but the logits are
-        not bit-identical to a bidirectional reference.
+        Checkpoints that declare ``use_bidirectional_attention="vision"``
+        (26B/31B; the E2B/E4B configs leave it unset and are causal by
+        design) let tokens inside one image block attend to each other —
+        transformers and mlx-vlm apply that overlay to every layer, and
+        upstream vLLM applies it on ``sliding_attention`` layers via an
+        ``mm_prefix_range`` in the attention metadata.  The Metal paged
+        path derives each query's visible range from its position alone
+        (``pagedattention.metal``: ``effective_context_len = context_len -
+        q_len + q_pos_in_seq + 1``) and the kernel takes no mask argument,
+        so image tokens here attend causally.  Closing the gap needs a
+        kernel-side range parameter, not an adapter change.
+
+        Measured impact (2026-08-20, gemma-4-26B-A4B-it-heretic-4bit,
+        greedy): over 30 image questions the two settings disagreed on 3
+        answers, 2 favouring bidirectional and 1 favouring causal (26/30
+        vs 28/30 correct), plus 1 more favouring causal on a separate
+        counting prompt — i.e. the wording of most outputs changes but no
+        measurable accuracy difference either way at this sample size.
     """
 
     forward_ready: bool = True
