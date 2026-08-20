@@ -92,11 +92,10 @@ def _dummy_image() -> Image.Image:
     return Image.fromarray((rng.random((192, 192, 3)) * 255).astype(np.uint8))
 
 
-def _build_image_inputs(model, processor):
-    """Encode 'describe the image' + one deterministic dummy image."""
+def _encode_prompt(model, processor, image):
+    """Encode 'describe the image' plus ``image`` with mlx-vlm's processor."""
     from mlx_vlm.prompt_utils import apply_chat_template
 
-    image = _dummy_image()
     prompt = apply_chat_template(
         processor, model.config, "describe the image", num_images=1
     )
@@ -104,6 +103,21 @@ def _build_image_inputs(model, processor):
     input_ids = mx.array(np.asarray(proc["input_ids"]))
     pixel_values = mx.array(np.asarray(proc["pixel_values"]))
     return input_ids, pixel_values
+
+
+def _build_image_inputs(model, processor):
+    """Encode 'describe the image' + one deterministic dummy image."""
+    return _encode_prompt(model, processor, _dummy_image())
+
+
+def _load_vllm_asset(name: str, ext: str) -> Image.Image:
+    """Fetch one of vLLM's public vision assets, skipping when offline."""
+    from vllm.assets.image import ImageAsset
+
+    try:
+        return ImageAsset(name).pil_image_ext(ext).convert("RGB")
+    except Exception as exc:  # noqa: BLE001 - any transport failure means skip
+        pytest.skip(f"vLLM asset {name!r} unavailable ({type(exc).__name__}): {exc}")
 
 
 def _to_vllm_processor_format(
@@ -318,7 +332,37 @@ def test_encode_multimodal_matches_tower_call(loaded):
     """
     model, processor = loaded
     _, pixel_values = _build_image_inputs(model, processor)
+    _assert_encode_matches_tower(model, pixel_values)
 
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("asset_name", "ext"),
+    [
+        pytest.param("stop_sign", "jpg", id="rgb-landscape"),
+        pytest.param("17-150x600", "jpg", id="aspect-1to4"),
+        pytest.param("Grayscale_8bits_palette_sample_image", "png", id="grayscale"),
+        pytest.param("handelsblatt-preview", "png", id="rgba-dense-text"),
+    ],
+)
+def test_encode_multimodal_matches_tower_on_vllm_assets(loaded, asset_name, ext):
+    """Run the same check over vLLM's own vision assets.
+
+    The dummy image above is square and RGB, so it exercises one shape of
+    the patch grid.  These assets cover the cases the encode path actually
+    branches on: a 1:4 portrait crop, a grayscale (mode ``L``) source, and
+    an RGBA page of dense text.  Each resolves to a different pooled token
+    count, so ``output_length = patches // pooling_kernel_size**2`` and the
+    padding-stripping mask are exercised rather than assumed.
+    """
+    model, processor = loaded
+    image = _load_vllm_asset(asset_name, ext)
+    _, pixel_values = _encode_prompt(model, processor, image)
+    _assert_encode_matches_tower(model, pixel_values)
+
+
+def _assert_encode_matches_tower(model, pixel_values) -> None:
+    """Assert ``encode_multimodal`` reproduces the tower's own forward."""
     reference = model.embed_vision(model.vision_tower(pixel_values))[0]
     mx.eval(reference)
 
