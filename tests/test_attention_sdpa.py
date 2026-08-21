@@ -618,8 +618,10 @@ class _PagedRoutingOpsSpy:
         _out: mx.array,
         window_seqlen_q: int = 1,
         sinks: mx.array | None = None,
+        mm_prefix_ranges: mx.array | None = None,
+        mm_prefix_clamp_sw: int = 1,
     ) -> None:
-        del window_seqlen_q, sinks
+        del window_seqlen_q, sinks, mm_prefix_ranges, mm_prefix_clamp_sw
         self.calls[-1].block_tables = block_tables.tolist()
         self.calls[-1].block_size = block_size
 
