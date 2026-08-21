@@ -500,5 +500,5 @@ class TestEncodeMultimodal:
             adapter.encode_multimodal([_feature(modality=modality)])
 
     def test_missing_tower_raises(self) -> None:
-        with pytest.raises(RuntimeError, match="vision tower not loaded"):
+        with pytest.raises(RuntimeError, match="vision stack not loaded"):
             _adapter().encode_multimodal([_feature()])

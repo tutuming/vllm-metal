@@ -52,6 +52,19 @@ class Gemma4MultimodalAdapter:
     """Runner gate for the multimodal forward path; False forces the runner
     to reject mm requests rather than invoke an incomplete adapter."""
 
+    uses_mm_prefix: bool = False
+    """Instance-set in ``from_loaded_model``: True only for the
+    encoder-free unified variant (12B), whose cross-patch mixing lives in
+    the LM's bidirectional image-block mask — without the kernel overlay
+    it answers image questions plausibly but wrongly.  The tower variants
+    stay causal even when their config declares
+    ``use_bidirectional_attention="vision"`` (26B/31B): measured
+    2026-08-21 on 26B, the overlay changed 0 of 12 answers while adding
+    +64% latency per warm image request (0.56s -> 0.92s median), on top
+    of the 30-question A/B where accuracy did not separate (26/30 vs
+    28/30, disagreements 2-2).  The doc-level deviation note stands.
+    """
+
     uses_mrope: bool = False
     """Gemma4 uses plain 1-D rotary positions (mlx_lm ``rope(x, offset=)``
     API); mm segments stay on the paged context's int-offset arange path."""
@@ -107,7 +120,8 @@ class Gemma4MultimodalAdapter:
         # so the adapter must apply it to match get_input_embeddings.
         embed_scale = float(language_model.model.embed_scale)
         config = model.config
-        return cls(
+        text_config = getattr(config, "text_config", config)
+        adapter = cls(
             vision_tower=vision_tower,
             vision_embedder=vision_embedder,
             embed_vision=embed_vision,
@@ -118,6 +132,13 @@ class Gemma4MultimodalAdapter:
             audio_token_id=getattr(config, "audio_token_id", None),
             video_token_id=getattr(config, "video_token_id", None),
         )
+        # Unified only: the tower variants measurably gain nothing from the
+        # overlay (see the class attribute docstring), so they keep the
+        # cheaper causal path.
+        adapter.uses_mm_prefix = vision_embedder is not None and (
+            getattr(text_config, "use_bidirectional_attention", None) == "vision"
+        )
+        return adapter
 
     # Vision-tower members driven directly by ``_encode_image``.  vLLM hands
     # this adapter pre-patchified pixels, so the tower's own ``__call__``

@@ -252,14 +252,20 @@ _PADDLEOCR_VL_MODEL_TYPES: frozenset[str] = frozenset({"paddleocr_vl"})
 _PADDLEOCR_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {"PaddleOCRVLForConditionalGeneration"}
 )
-# Only the tower variant (E2B/E4B/26B/31B) is served here.  The
-# encoder-free unified variant (12B, ``gemma4_unified``) has no vision
-# encoder at all: cross-patch mixing happens inside the language model
-# via the bidirectional image-block mask, which the Metal paged path
-# cannot express, so serving it would silently degrade image answers.
-# See Gemma4MultimodalAdapter for the measurement.
-_GEMMA4_MM_MODEL_TYPES: frozenset[str] = frozenset({"gemma4"})
-_GEMMA4_MM_ARCHITECTURES: frozenset[str] = frozenset({"Gemma4ForConditionalGeneration"})
+# Both Gemma 4 layouts share one adapter: the tower variant
+# (E2B/E4B/26B/31B, ``gemma4``) and the encoder-free unified variant
+# (12B, ``gemma4_unified``), whose ``vision_embedder`` has no
+# self-attention — cross-patch mixing happens inside the language model
+# via the bidirectional image-block mask.  The unified variant therefore
+# requires the paged kernel's mm_prefix ranges (the adapter flips
+# ``uses_mm_prefix`` in ``from_loaded_model``); without them it answers
+# image questions plausibly but wrongly (measured 2026-08-21: causal
+# 'OPUS'/'dog'/'SMALL_LANG_MODEL' vs reference
+# 'STOP'/'Pigeon'/'ReaderLM-v2').
+_GEMMA4_MM_MODEL_TYPES: frozenset[str] = frozenset({"gemma4", "gemma4_unified"})
+_GEMMA4_MM_ARCHITECTURES: frozenset[str] = frozenset(
+    {"Gemma4ForConditionalGeneration", "Gemma4UnifiedForConditionalGeneration"}
+)
 
 
 class DefaultModelAdapter(ModelAdapter):

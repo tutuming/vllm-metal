@@ -735,6 +735,10 @@ class TestBuildMultimodalAdapter:
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
 
         assert isinstance(adapter, Gemma4MultimodalAdapter)
+        # Tower variants keep the causal path even when the checkpoint
+        # declares bidirectional vision (26B/31B): the overlay measurably
+        # changes no answers there and costs +64% per image request.
+        assert adapter.uses_mm_prefix is False
 
     @pytest.mark.parametrize(
         "hf_config",
@@ -760,7 +764,10 @@ class TestBuildMultimodalAdapter:
         """
         language_model = _Gemma4LanguageModelStub()
         model = SimpleNamespace(
-            config=SimpleNamespace(image_token_id=1),
+            config=SimpleNamespace(
+                image_token_id=1,
+                text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+            ),
             vision_embedder=_Gemma4VisionEmbedderStub(),
             embed_vision=lambda hidden: hidden,
             language_model=language_model,
@@ -770,6 +777,9 @@ class TestBuildMultimodalAdapter:
 
         assert isinstance(adapter, Gemma4MultimodalAdapter)
         assert adapter.text_model() is language_model
+        # The encoder-free variant NEEDS the PrefixLM overlay: its
+        # cross-patch mixing lives in the LM's bidirectional image mask.
+        assert adapter.uses_mm_prefix is True
 
     def test_generic_vlm_has_no_model_owned_adapter(self) -> None:
         model = SimpleNamespace()

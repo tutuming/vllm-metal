@@ -46,7 +46,7 @@ Native multimodal support currently targets image-only vision-language requests 
 | --- | --- | --- | --- | --- |
 | Qwen3-VL | 🔵 | native multimodal paged generation | image input, no video | `mlx-community/Qwen3-VL-4B-Instruct-4bit` |
 | PaddleOCR-VL | 🔵 | native multimodal paged generation | image input, no video | `PaddlePaddle/PaddleOCR-VL-1.6` |
-| Gemma 4 | 🔵 | native multimodal paged generation (`VLLM_METAL_MULTIMODAL_MODE=multimodal-native`) | image input, no audio/video; image tokens attend causally, so 26B/31B lose the `use_bidirectional_attention="vision"` overlay (E2B/E4B are causal by design) | `mlx-community/gemma-4-E4B-it-4bit` |
+| Gemma 4 | 🔵 | native multimodal paged generation (`VLLM_METAL_MULTIMODAL_MODE=multimodal-native`); all five variants including the encoder-free unified 12B | image input, no audio/video; tower variants (E2B/E4B/26B/31B) keep causal image attention — measured on 26B, the bidirectional overlay changes no answers and costs +64% per image request — while the unified 12B uses the paged kernel's PrefixLM ranges, which its encoder-free design requires | `mlx-community/gemma-4-E4B-it-4bit` |
 
 ## Text-Only Language Models
 
