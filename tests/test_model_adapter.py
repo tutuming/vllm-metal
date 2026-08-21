@@ -8,6 +8,7 @@ import pytest
 
 import vllm_metal.envs as envs
 from vllm_metal.config import reset_config
+from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter
 from vllm_metal.multimodal.paddleocr_vl import PaddleOCRVLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1.model_adapter import (
@@ -565,6 +566,58 @@ class _Qwen35LanguageModelStub:
         return None
 
 
+class _Gemma4LanguageModelStub:
+    def __init__(self) -> None:
+        self.model = SimpleNamespace(
+            embed_tokens=lambda input_ids: input_ids,
+            embed_scale=1.0,
+            hidden_size_per_layer_input=0,
+        )
+
+    def __call__(
+        self,
+        inputs: object,
+        inputs_embeds: object | None = None,
+        cache: object | None = None,
+        per_layer_inputs: object | None = None,
+    ) -> None:
+        return None
+
+
+class _Gemma4VisionEmbedderStub:
+    """Encoder-free vision embedder shape used by the unified variant."""
+
+    def __init__(self) -> None:
+        self.patch_dense = SimpleNamespace(weight=SimpleNamespace(dtype="float16"))
+        self.pos_embedding = SimpleNamespace(shape=(1120, 2, 8))
+
+    def __call__(self, pixel_values: object, position_ids: object) -> object:
+        return pixel_values
+
+
+class _Gemma4VisionTowerStub:
+    """Minimal stand-in for the members the adapter validates at load time."""
+
+    def __init__(self) -> None:
+        self.pooling_kernel_size = 3
+        self.patch_embedder = SimpleNamespace(
+            input_proj=SimpleNamespace(weight=SimpleNamespace(dtype="float16")),
+            _position_embeddings=lambda positions, padding: positions,
+        )
+
+    def encoder(self, hidden: object, positions: object, mask: object) -> object:
+        return hidden
+
+    def pooler(
+        self,
+        hidden: object,
+        positions: object,
+        padding: object,
+        output_length: int | None = None,
+    ) -> object:
+        return hidden, padding
+
+
 class _PaddleOCRLanguageModelStub:
     def __init__(self) -> None:
         self.model = SimpleNamespace(embed_tokens=lambda input_ids: input_ids)
@@ -647,6 +700,86 @@ class TestBuildMultimodalAdapter:
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
 
         assert isinstance(adapter, PaddleOCRVLMultimodalAdapter)
+
+    def test_builds_gemma4_adapter_from_model_type(self) -> None:
+        language_model = _Gemma4LanguageModelStub()
+        model = SimpleNamespace(
+            config=SimpleNamespace(
+                image_token_id=1,
+                audio_token_id=2,
+                video_token_id=3,
+            ),
+            vision_tower=_Gemma4VisionTowerStub(),
+            embed_vision=lambda hidden: hidden,
+            language_model=language_model,
+        )
+        hf_config = SimpleNamespace(model_type="gemma4")
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Gemma4MultimodalAdapter)
+        assert adapter.text_model() is language_model
+
+    def test_builds_gemma4_adapter_from_architecture(self) -> None:
+        model = SimpleNamespace(
+            config=SimpleNamespace(image_token_id=1),
+            vision_tower=_Gemma4VisionTowerStub(),
+            embed_vision=lambda hidden: hidden,
+            language_model=_Gemma4LanguageModelStub(),
+        )
+        hf_config = SimpleNamespace(
+            model_type="custom",
+            architectures=["Gemma4ForConditionalGeneration"],
+        )
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Gemma4MultimodalAdapter)
+        # Tower variants keep the causal path even when the checkpoint
+        # declares bidirectional vision (26B/31B): the overlay measurably
+        # changes no answers there and costs +64% per image request.
+        assert adapter.uses_mm_prefix is False
+
+    @pytest.mark.parametrize(
+        "hf_config",
+        [
+            pytest.param(
+                SimpleNamespace(model_type="gemma4_unified"), id="by-model-type"
+            ),
+            pytest.param(
+                SimpleNamespace(
+                    model_type="custom",
+                    architectures=["Gemma4UnifiedForConditionalGeneration"],
+                ),
+                id="by-architecture",
+            ),
+        ],
+    )
+    def test_builds_gemma4_adapter_for_unified_variant(self, hf_config) -> None:
+        """Gemma 4 12B (``gemma4_unified``) shares this adapter.
+
+        Its composite is encoder-free: no ``vision_tower``, an additive
+        ``vision_embedder`` instead.  The adapter has to accept that shape
+        rather than demanding the tower.
+        """
+        language_model = _Gemma4LanguageModelStub()
+        model = SimpleNamespace(
+            config=SimpleNamespace(
+                image_token_id=1,
+                text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+            ),
+            vision_embedder=_Gemma4VisionEmbedderStub(),
+            embed_vision=lambda hidden: hidden,
+            language_model=language_model,
+        )
+
+        adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
+
+        assert isinstance(adapter, Gemma4MultimodalAdapter)
+        assert adapter.text_model() is language_model
+        # The encoder-free variant NEEDS the PrefixLM overlay: its
+        # cross-patch mixing lives in the LM's bidirectional image mask.
+        assert adapter.uses_mm_prefix is True
 
     def test_generic_vlm_has_no_model_owned_adapter(self) -> None:
         model = SimpleNamespace()

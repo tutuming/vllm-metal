@@ -27,6 +27,11 @@ class PaddleOCRVLMultimodalAdapter:
 
     forward_ready: bool = True
 
+    uses_mrope: bool = True
+    """PaddleOCR-VL consumes M-RoPE positions (``get_rope_index`` +
+    model-level position state); mm segments carry caller-built
+    positions."""
+
     uses_mm_prefix: bool = False
     """Causal image attention; no PrefixLM bidirectional spans."""
 

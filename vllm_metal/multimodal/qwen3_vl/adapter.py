@@ -36,6 +36,11 @@ class Qwen3VLMultimodalAdapter:
     """Runner gate for the multimodal forward path; False forces the runner
     to reject mm requests rather than invoke an incomplete adapter."""
 
+    uses_mrope: bool = True
+    """Qwen3-VL consumes 3-axis M-RoPE positions via ``rotary_emb``; the
+    runner supplies caller-built per-segment positions through
+    ``ctx.segment_positions``."""
+
     requires_explicit_positions: bool = False
     """Qwen3-VL attention applies RoPE from the paged context
     (``apply_packed_rope`` + ``ctx.offsets``), so text-only batches are
