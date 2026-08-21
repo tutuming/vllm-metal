@@ -241,6 +241,12 @@ _PADDLEOCR_VL_MODEL_TYPES: frozenset[str] = frozenset({"paddleocr_vl"})
 _PADDLEOCR_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {"PaddleOCRVLForConditionalGeneration"}
 )
+# Only the tower variant (E2B/E4B/26B/31B) is served here.  The
+# encoder-free unified variant (12B, ``gemma4_unified``) has no vision
+# encoder at all: cross-patch mixing happens inside the language model
+# via the bidirectional image-block mask, which the Metal paged path
+# cannot express, so serving it would silently degrade image answers.
+# See Gemma4MultimodalAdapter for the measurement.
 _GEMMA4_MM_MODEL_TYPES: frozenset[str] = frozenset({"gemma4"})
 _GEMMA4_MM_ARCHITECTURES: frozenset[str] = frozenset({"Gemma4ForConditionalGeneration"})
 
