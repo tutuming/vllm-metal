@@ -65,6 +65,7 @@ class Gemma4MultimodalAdapter:
         self,
         *,
         vision_tower: Any | None = None,
+        vision_embedder: Any | None = None,
         embed_vision: Any | None = None,
         language_model: Any | None = None,
         embed_tokens_fn: Callable[[Any], Any] | None = None,
@@ -74,6 +75,7 @@ class Gemma4MultimodalAdapter:
         video_token_id: int | None = None,
     ) -> None:
         self._vision_tower = vision_tower
+        self._vision_embedder = vision_embedder
         self._embed_vision = embed_vision
         self._language_model = language_model
         self._embed_tokens_fn = embed_tokens_fn
@@ -84,11 +86,21 @@ class Gemma4MultimodalAdapter:
 
     @classmethod
     def from_loaded_model(cls, model: Any) -> Gemma4MultimodalAdapter:
-        """Create an adapter from an mlx-vlm Gemma4 composite."""
-        vision_tower = model.vision_tower
+        """Create an adapter from an mlx-vlm Gemma4 composite.
+
+        Two vision stacks ship under this family, and the loaded composite
+        says which one is present: the tower variant (E2B/E4B/26B/31B)
+        exposes ``vision_tower``, while the unified variant (12B,
+        ``gemma4_unified``) is encoder-free and exposes
+        ``vision_embedder``.  Everything downstream — text backbone,
+        embedding scale, per-layer inputs, positions — is shared, so only
+        the image encode branches.
+        """
+        vision_tower = getattr(model, "vision_tower", None)
+        vision_embedder = getattr(model, "vision_embedder", None)
         embed_vision = model.embed_vision
         language_model = model.language_model
-        cls._validate_vision_tower(vision_tower)
+        cls._validate_vision_stack(vision_tower, vision_embedder)
         embed_tokens_fn = cls._resolve_embed_tokens(language_model)
         # Gemma scales input embeddings by sqrt(hidden_size); mlx_vlm keeps
         # the factor on the text backbone rather than inside embed_tokens,
@@ -97,6 +109,7 @@ class Gemma4MultimodalAdapter:
         config = model.config
         return cls(
             vision_tower=vision_tower,
+            vision_embedder=vision_embedder,
             embed_vision=embed_vision,
             language_model=language_model,
             embed_tokens_fn=embed_tokens_fn,
@@ -120,6 +133,52 @@ class Gemma4MultimodalAdapter:
         ("pooler", True),
         ("pooling_kernel_size", False),
     )
+
+    # Members driven by the encoder-free ``vision_embedder`` path (12B).
+    # That variant needs no tower: the processor already emits pooled
+    # patches, so the stages are a LayerNorm/Linear stack plus additive
+    # position embeddings.
+    _REQUIRED_EMBEDDER_MEMBERS: tuple[tuple[str, bool], ...] = (
+        ("patch_dense.weight", False),
+        ("pos_embedding", False),
+    )
+
+    @classmethod
+    def _validate_vision_stack(cls, vision_tower: Any, vision_embedder: Any) -> None:
+        """Fail loudly when neither known vision stack is present."""
+        if vision_tower is not None:
+            cls._validate_vision_tower(vision_tower)
+            return
+        if vision_embedder is not None:
+            cls._validate_vision_embedder(vision_embedder)
+            return
+        raise RuntimeError(
+            "neither vision_tower nor vision_embedder is present on the "
+            "loaded Gemma4 composite; the multimodal adapter requires the "
+            "mlx_vlm VLM model, not the mlx_lm text backbone."
+        )
+
+    @classmethod
+    def _validate_vision_embedder(cls, vision_embedder: Any) -> None:
+        """Fail loudly when the encoder-free embedder drifts."""
+        if not callable(vision_embedder):
+            raise RuntimeError(
+                "vision_embedder is not callable; mlx_vlm version drift detected."
+            )
+        for path, must_be_callable in cls._REQUIRED_EMBEDDER_MEMBERS:
+            member: Any = vision_embedder
+            for attribute in path.split("."):
+                member = getattr(member, attribute, None)
+                if member is None:
+                    raise RuntimeError(
+                        f"vision_embedder.{path} missing; mlx_vlm version "
+                        "drift detected."
+                    )
+            if must_be_callable and not callable(member):
+                raise RuntimeError(
+                    f"vision_embedder.{path} is not callable; mlx_vlm "
+                    "version drift detected."
+                )
 
     @classmethod
     def _validate_vision_tower(cls, vision_tower: Any) -> None:
@@ -248,9 +307,11 @@ class Gemma4MultimodalAdapter:
         rescale + ``input_proj`` + position embeddings → encoder →
         pooler (strip padding) → ``embed_vision``.
         """
-        if self._vision_tower is None or self._embed_vision is None:
+        if self._embed_vision is None or (
+            self._vision_tower is None and self._vision_embedder is None
+        ):
             raise RuntimeError(
-                "vision tower not loaded; encode_multimodal unavailable. "
+                "vision stack not loaded; encode_multimodal unavailable. "
                 "Construct via Gemma4MultimodalAdapter.from_loaded_model."
             )
 
@@ -293,6 +354,37 @@ class Gemma4MultimodalAdapter:
         return outputs
 
     def _encode_image(self, pixel_values: mx.array, position_ids: mx.array) -> mx.array:
+        """Encode one patchified image; return ``(tokens, hidden)``."""
+        if self._vision_tower is not None:
+            return self._encode_image_tower(pixel_values, position_ids)
+        return self._encode_image_unified(pixel_values, position_ids)
+
+    def _encode_image_unified(
+        self, pixel_values: mx.array, position_ids: mx.array
+    ) -> mx.array:
+        """Encoder-free path for ``gemma4_unified`` (12B).
+
+        Mirrors upstream vLLM's ``Gemma4Unified _process_image_input``:
+        the processor already emits pooled patches, so the embedder's
+        LayerNorm/Linear stack plus additive position embeddings is the
+        whole vision path, and padding rows (position ``(-1, -1)``) are
+        stripped after projection instead of by a pooler mask.
+        """
+        embedder = self._vision_embedder
+        embed_vision = self._embed_vision
+        assert embedder is not None and embed_vision is not None
+
+        pv = pixel_values[None]  # (1, patches, patch_pixels)
+        pos = position_ids[None]  # (1, patches, 2)
+        projected = embed_vision(embedder(pv, pos))
+
+        padding = mx.all(pos == -1, axis=-1)
+        n_valid = int((~padding[0]).astype(mx.int32).sum().item())
+        return projected[0, :n_valid]
+
+    def _encode_image_tower(
+        self, pixel_values: mx.array, position_ids: mx.array
+    ) -> mx.array:
         """Run one patchified image through the tower; return (tokens, hidden).
 
         Follows ``transformers`` ``Gemma4VisionPatchEmbedder.forward``

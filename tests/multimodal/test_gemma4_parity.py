@@ -92,6 +92,11 @@ def _dummy_image() -> Image.Image:
     return Image.fromarray((rng.random((192, 192, 3)) * 255).astype(np.uint8))
 
 
+def _is_unified(model) -> bool:
+    """True for the encoder-free ``gemma4_unified`` composite (12B)."""
+    return getattr(model, "vision_tower", None) is None
+
+
 def _encode_prompt(model, processor, image):
     """Encode 'describe the image' plus ``image`` with mlx-vlm's processor."""
     from mlx_vlm.prompt_utils import apply_chat_template
@@ -102,12 +107,43 @@ def _encode_prompt(model, processor, image):
     proc = processor(text=[prompt], images=[image], return_tensors="np")
     input_ids = mx.array(np.asarray(proc["input_ids"]))
     pixel_values = mx.array(np.asarray(proc["pixel_values"]))
-    return input_ids, pixel_values
+    position_ids = (
+        mx.array(np.asarray(proc["image_position_ids"])).astype(mx.int32)
+        if "image_position_ids" in proc
+        else None
+    )
+    return input_ids, pixel_values, position_ids
 
 
 def _build_image_inputs(model, processor):
     """Encode 'describe the image' + one deterministic dummy image."""
     return _encode_prompt(model, processor, _dummy_image())
+
+
+def _vllm_image_inputs(model, pixel_values, position_ids):
+    """Return the ``(pixel_values, position_ids)`` pair vLLM would supply.
+
+    The unified processor already emits vLLM's patchified layout, so it is
+    passed through.  The tower variant's processor emits raw images, which
+    this file reconstructs into that same layout.
+    """
+    if _is_unified(model):
+        assert position_ids is not None, "unified processor must emit positions"
+        return (
+            torch.from_numpy(np.asarray(pixel_values)[0]),
+            torch.from_numpy(np.asarray(position_ids)[0]),
+        )
+    return _to_vllm_processor_format(pixel_values, model.vision_tower)
+
+
+def _reference_image_features(model, pixel_values, position_ids) -> mx.array:
+    """Image features straight from mlx-vlm, bypassing the adapter."""
+    if _is_unified(model):
+        features = model.get_image_features(pixel_values, position_ids)
+    else:
+        features = model.embed_vision(model.vision_tower(pixel_values))[0]
+    mx.eval(features)
+    return features
 
 
 def _load_vllm_asset(name: str, ext: str) -> Image.Image:
@@ -190,14 +226,17 @@ class _CallRecorder:
         return self._language_model(*args, **kwargs)
 
 
-def _reference_logits(model, input_ids, pixel_values) -> mx.array:
-    out: Any = model(input_ids, pixel_values=pixel_values)
+def _reference_logits(model, input_ids, pixel_values, position_ids) -> mx.array:
+    kwargs: dict[str, Any] = {"pixel_values": pixel_values}
+    if _is_unified(model):
+        kwargs["image_position_ids"] = position_ids
+    out: Any = model(input_ids, **kwargs)
     logits = getattr(out, "logits", out)
     mx.eval(logits)
     return logits
 
 
-def _adapter_logits(model, input_ids, pixel_values) -> mx.array:
+def _adapter_logits(model, input_ids, pixel_values, position_ids) -> mx.array:
     adapter = Gemma4MultimodalAdapter.from_loaded_model(model)
     image_token_id = int(model.config.image_token_id)
 
@@ -206,7 +245,7 @@ def _adapter_logits(model, input_ids, pixel_values) -> mx.array:
     placeholder_positions = np.where(is_image_np)[0]
     assert placeholder_positions.size > 0, "processor produced no image placeholders"
 
-    patches, positions = _to_vllm_processor_format(pixel_values, model.vision_tower)
+    patches, positions = _vllm_image_inputs(model, pixel_values, position_ids)
     feature = _build_feature(
         patches,
         positions,
@@ -256,10 +295,10 @@ def _adapter_logits(model, input_ids, pixel_values) -> mx.array:
 @pytest.mark.slow
 def test_call_lm_logits_match_reference(loaded):
     model, processor = loaded
-    input_ids, pixel_values = _build_image_inputs(model, processor)
+    input_ids, pixel_values, position_ids = _build_image_inputs(model, processor)
 
-    ref = _reference_logits(model, input_ids, pixel_values)
-    got = _adapter_logits(model, input_ids, pixel_values)
+    ref = _reference_logits(model, input_ids, pixel_values, position_ids)
+    got = _adapter_logits(model, input_ids, pixel_values, position_ids)
 
     assert got.shape == ref.shape, (
         f"adapter logits shape {got.shape} differs from reference {ref.shape}"
@@ -302,7 +341,12 @@ def test_processor_format_matches_transformers(loaded):
     from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
 
     model, processor = loaded
-    _, pixel_values = _build_image_inputs(model, processor)
+    if _is_unified(model):
+        pytest.skip(
+            "the unified processor already emits vLLM's layout, so this file "
+            "reconstructs nothing for it and there is no claim to pin"
+        )
+    _, pixel_values, _ = _build_image_inputs(model, processor)
 
     try:
         hf_processor = Gemma4Processor.from_pretrained(MODEL_ID)
@@ -339,8 +383,8 @@ def test_encode_multimodal_matches_tower_call(loaded):
     "vision pipeline" rather than "somewhere in the forward".
     """
     model, processor = loaded
-    _, pixel_values = _build_image_inputs(model, processor)
-    _assert_encode_matches_tower(model, pixel_values)
+    _, pixel_values, position_ids = _build_image_inputs(model, processor)
+    _assert_encode_matches_reference(model, pixel_values, position_ids)
 
 
 @pytest.mark.slow
@@ -365,17 +409,16 @@ def test_encode_multimodal_matches_tower_on_vllm_assets(loaded, asset_name, ext)
     """
     model, processor = loaded
     image = _load_vllm_asset(asset_name, ext)
-    _, pixel_values = _encode_prompt(model, processor, image)
-    _assert_encode_matches_tower(model, pixel_values)
+    _, pixel_values, position_ids = _encode_prompt(model, processor, image)
+    _assert_encode_matches_reference(model, pixel_values, position_ids)
 
 
-def _assert_encode_matches_tower(model, pixel_values) -> None:
-    """Assert ``encode_multimodal`` reproduces the tower's own forward."""
-    reference = model.embed_vision(model.vision_tower(pixel_values))[0]
-    mx.eval(reference)
+def _assert_encode_matches_reference(model, pixel_values, position_ids) -> None:
+    """Assert ``encode_multimodal`` reproduces mlx-vlm's own image features."""
+    reference = _reference_image_features(model, pixel_values, position_ids)
 
     adapter = Gemma4MultimodalAdapter.from_loaded_model(model)
-    patches, positions = _to_vllm_processor_format(pixel_values, model.vision_tower)
+    patches, positions = _vllm_image_inputs(model, pixel_values, position_ids)
     feature = _build_feature(patches, positions, 0, int(reference.shape[0]))
     got = adapter.encode_multimodal([feature])[0].hidden_states
     mx.eval(got)

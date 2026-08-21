@@ -584,6 +584,17 @@ class _Gemma4LanguageModelStub:
         return None
 
 
+class _Gemma4VisionEmbedderStub:
+    """Encoder-free vision embedder shape used by the unified variant."""
+
+    def __init__(self) -> None:
+        self.patch_dense = SimpleNamespace(weight=SimpleNamespace(dtype="float16"))
+        self.pos_embedding = SimpleNamespace(shape=(1120, 2, 8))
+
+    def __call__(self, pixel_values: object, position_ids: object) -> object:
+        return pixel_values
+
+
 class _Gemma4VisionTowerStub:
     """Minimal stand-in for the members the adapter validates at load time."""
 
@@ -725,23 +736,40 @@ class TestBuildMultimodalAdapter:
 
         assert isinstance(adapter, Gemma4MultimodalAdapter)
 
-    def test_gemma4_unified_is_a_different_architecture(self) -> None:
-        """``gemma4_unified`` (Gemma 4 12B) must not claim this adapter.
+    @pytest.mark.parametrize(
+        "hf_config",
+        [
+            pytest.param(
+                SimpleNamespace(model_type="gemma4_unified"), id="by-model-type"
+            ),
+            pytest.param(
+                SimpleNamespace(
+                    model_type="custom",
+                    architectures=["Gemma4UnifiedForConditionalGeneration"],
+                ),
+                id="by-architecture",
+            ),
+        ],
+    )
+    def test_builds_gemma4_adapter_for_unified_variant(self, hf_config) -> None:
+        """Gemma 4 12B (``gemma4_unified``) shares this adapter.
 
-        It is a separate model type with its own mlx-vlm module, whose
-        composite exposes ``vision_embedder`` instead of the
-        ``vision_tower`` this adapter drives, so claiming it would fail at
-        load time.
+        Its composite is encoder-free: no ``vision_tower``, an additive
+        ``vision_embedder`` instead.  The adapter has to accept that shape
+        rather than demanding the tower.
         """
-        model = SimpleNamespace(vision_embedder=object(), language_model=object())
-        hf_config = SimpleNamespace(
-            model_type="gemma4_unified",
-            architectures=["Gemma4UnifiedForConditionalGeneration"],
+        language_model = _Gemma4LanguageModelStub()
+        model = SimpleNamespace(
+            config=SimpleNamespace(image_token_id=1),
+            vision_embedder=_Gemma4VisionEmbedderStub(),
+            embed_vision=lambda hidden: hidden,
+            language_model=language_model,
         )
 
         adapter = DefaultModelAdapter().build_multimodal_adapter(model, hf_config)
 
-        assert adapter is None
+        assert isinstance(adapter, Gemma4MultimodalAdapter)
+        assert adapter.text_model() is language_model
 
     def test_generic_vlm_has_no_model_owned_adapter(self) -> None:
         model = SimpleNamespace()
