@@ -1692,3 +1692,44 @@ class TestAutoFitMaxModelLenChain:
 
         with pytest.raises(ValueError, match="Cannot auto-fit max_model_len"):
             get_kv_cache_configs(vllm_config, [specs], [available])
+
+
+class TestMmPrefixChunkedInputForcing:
+    """Prefix-LM multimodal models must not split an image across chunks.
+
+    A chunk-1 image query cannot attend to chunk-2 patch KV that is not
+    written yet, so its hidden states (and every layer's KV derived from
+    them) would commit without the bidirectional context.  Mirror of
+    upstream vLLM's forcing in platforms/cuda.py.
+    """
+
+    def _config(self, *, prefix_lm: bool, multimodal: bool):
+        helper = TestMetalPlatform()
+        # data_parallel_size=1 keeps check_and_update_config off the DP/Ray
+        # admission path; this class only exercises the scheduler forcing.
+        vllm_config = helper._dp_vllm_config(
+            parallel={"data_parallel_size": 1, "data_parallel_size_local": 1}
+        )
+        vllm_config.model_config.is_mm_prefix_lm = prefix_lm
+        vllm_config.scheduler_config.is_multimodal_model = multimodal
+        vllm_config.scheduler_config.disable_chunked_mm_input = False
+        return vllm_config
+
+    def test_forces_disable_for_prefix_lm_multimodal(self) -> None:
+        reset_config()
+        vllm_config = self._config(prefix_lm=True, multimodal=True)
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert vllm_config.scheduler_config.disable_chunked_mm_input is True
+
+    def test_text_only_prefix_lm_untouched(self) -> None:
+        # auto mode clears the multimodal config; nothing to protect.
+        reset_config()
+        vllm_config = self._config(prefix_lm=True, multimodal=False)
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert vllm_config.scheduler_config.disable_chunked_mm_input is False
+
+    def test_causal_multimodal_untouched(self) -> None:
+        reset_config()
+        vllm_config = self._config(prefix_lm=False, multimodal=True)
+        MetalPlatform.check_and_update_config(vllm_config)
+        assert vllm_config.scheduler_config.disable_chunked_mm_input is False

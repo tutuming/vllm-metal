@@ -368,6 +368,29 @@ class MetalPlatform(Platform):
 
         logger.debug("Metal config: %s", config)
 
+        # Prefix-LM multimodal models (Gemma 4 with
+        # use_bidirectional_attention="vision") must not have an image split
+        # across prefill chunks: a chunk-1 image query cannot attend to
+        # chunk-2 patch KV that is not written yet, so its hidden states —
+        # and every layer's KV derived from them — would be committed
+        # without the bidirectional context and never corrected.  Mirror of
+        # upstream vLLM's forcing in platforms/cuda.py; the paged kernel's
+        # mm_prefix ranges assume an image's soft tokens land in one chunk.
+        # getattr: model_config may be a stand-in during testing (mirrors
+        # upstream's "model_config may be None during testing" guard).
+        scheduler_config = vllm_config.scheduler_config
+        if (
+            model_config is not None
+            and getattr(model_config, "is_mm_prefix_lm", False)
+            and getattr(scheduler_config, "is_multimodal_model", False)
+            and not getattr(scheduler_config, "disable_chunked_mm_input", False)
+        ):
+            logger.warning(
+                "Forcing --disable_chunked_mm_input for models with "
+                "multimodal-bidirectional attention."
+            )
+            scheduler_config.disable_chunked_mm_input = True
+
         # Set worker class for Metal
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm_metal.v1.worker.MetalWorker"
