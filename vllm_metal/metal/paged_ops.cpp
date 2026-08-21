@@ -248,7 +248,12 @@ static void bind_paged_attn_buffers(
     int num_kv_heads, float softcap,
     const array& block_tables, const array& seq_lens,
     const array& cu_seqlens_q,
-    int sliding_window) {
+    int sliding_window,
+    // PrefixLM bidirectional ranges (slots 28-30); nullptr disables and the
+    // kernel argument stays undeclared behind the use_mm_prefix constant.
+    const array* mm_prefix_ranges = nullptr,
+    int max_mm_ranges = 0,
+    int mm_prefix_clamp_sw = 1) {
   int num_heads = static_cast<int>(query.shape(1));
   int head_size = static_cast<int>(query.shape(2));
 
@@ -280,6 +285,14 @@ static void bind_paged_attn_buffers(
   enc.set_bytes(num_seqs_i, 20);
   int32_t sliding_window_i = static_cast<int32_t>(sliding_window);
   enc.set_bytes(sliding_window_i, 21);
+
+  if (mm_prefix_ranges != nullptr) {
+    enc.set_input_array(*mm_prefix_ranges, 28);
+    int32_t max_mm_i = static_cast<int32_t>(max_mm_ranges);
+    enc.set_bytes(max_mm_i, 29);
+    int32_t clamp_i = static_cast<int32_t>(mm_prefix_clamp_sw);
+    enc.set_bytes(clamp_i, 30);
+  }
 }
 
 // Tiled kernel: Flash-Attention-style with simdgroup 8×8 MMA.
@@ -379,7 +392,10 @@ static void dispatch_paged_attention_tiled(
     const array& block_tables, const array& seq_lens,
     const array& cu_seqlens_q,
     int block_size, int max_seq_len, int sliding_window,
-    TileConfig cfg, Stream s, const array* sinks) {
+    TileConfig cfg, Stream s, const array* sinks,
+    const array* mm_prefix_ranges = nullptr,
+    int max_mm_ranges = 0,
+    int mm_prefix_clamp_sw = 1) {
   auto& d = metal::device(s.device);
 
   int total_q_tokens = static_cast<int>(query.shape(0));
@@ -397,12 +413,15 @@ static void dispatch_paged_attention_tiled(
       "_bq" + std::to_string(cfg.BQ) +
       "_tk" + std::to_string(cfg.TILE_KV) +
       "_nt" + std::to_string(cfg.NUM_THREADS);
-  std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0");
+  bool use_mm_prefix = mm_prefix_ranges != nullptr;
+  std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0") +
+                          "_mm" + (use_mm_prefix ? "1" : "0");
 
   auto* lib = d.get_library("paged_attention_v2_kern");
   auto* kernel = d.get_kernel(
       base_kname, lib, hash_name,
-      {{&use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)}});
+      {{&use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)},
+       {&use_mm_prefix, MTL::DataType::DataTypeBool, NS::UInteger(120)}});
 
   const int t_size = static_cast<int>(query.itemsize());
   // S, O, m, l are register-resident, so no S/O/M/L threadgroup buffers.
@@ -422,7 +441,8 @@ static void dispatch_paged_attention_tiled(
 
   bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
                           num_kv_heads, softcap, block_tables, seq_lens,
-                          cu_seqlens_q, sliding_window);
+                          cu_seqlens_q, sliding_window,
+                          mm_prefix_ranges, max_mm_ranges, mm_prefix_clamp_sw);
   enc.set_bytes(scale, 9);
   if (use_sinks) {
     enc.set_input_array(*sinks, 18);
@@ -452,7 +472,12 @@ static void dispatch_paged_attention_v2_online(
     // Attention sinks (optional): one float per query head, a learned logit
     // that joins the softmax denominator without contributing a value row.
     // nullptr for every model that has no sinks, which is the common case.
-    const array* sinks = nullptr) {
+    const array* sinks = nullptr,
+    // PrefixLM bidirectional ranges (optional): [num_seqs, max_mm_ranges, 2]
+    // int32 inclusive [start, end) — start >= end marks a padding slot.
+    const array* mm_prefix_ranges = nullptr,
+    int max_mm_ranges = 0,
+    int mm_prefix_clamp_sw = 1) {
   int head_size = static_cast<int>(query.shape(2));
 
   // Tiled kernel for prefill batches, matching vLLM Triton's 2D/3D dispatch
@@ -479,7 +504,10 @@ static void dispatch_paged_attention_v2_online(
   // pagedattention_tiled.metal folds the sink into each row's denominator-only
   // softmax state before final normalization.
   if (has_prefill && !window_batch && !use_turboquant && dtype_ok) {
-    if (nax_eligible(query.dtype(), head_size, block_size)) {
+    // NAX has no mm_prefix port yet; prefix-LM prefills take the tiled
+    // kernel (or the per-token fallback) so the override actually applies.
+    if (mm_prefix_ranges == nullptr &&
+        nax_eligible(query.dtype(), head_size, block_size)) {
       dispatch_paged_attention_nax(
           out, query, key_cache, value_cache,
           num_kv_heads, scale, softcap,
@@ -492,7 +520,8 @@ static void dispatch_paged_attention_v2_online(
           out, query, key_cache, value_cache,
           num_kv_heads, scale, softcap,
           block_tables, seq_lens, cu_seqlens_q,
-          block_size, max_seq_len, sliding_window, *cfg, s, sinks);
+          block_size, max_seq_len, sliding_window, *cfg, s, sinks,
+          mm_prefix_ranges, max_mm_ranges, mm_prefix_clamp_sw);
       return;
     }
   }
@@ -551,6 +580,7 @@ static void dispatch_paged_attention_v2_online(
   bool use_fp8           = false;
   bool use_sinks         = sinks != nullptr;
   bool use_tq_fc         = use_turboquant;
+  bool use_mm_prefix_fc  = mm_prefix_ranges != nullptr;
   int  k_bits_i          = k_bits;
   int  v_bits_i          = v_bits;
 
@@ -562,7 +592,8 @@ static void dispatch_paged_attention_v2_online(
       + "_kb" + std::to_string(k_bits_i)
       + "_vb" + std::to_string(v_bits_i)
       + "_wq" + std::to_string(window_q_fc)
-      + "_sk" + (use_sinks ? "1" : "0");
+      + "_sk" + (use_sinks ? "1" : "0")
+      + "_mm" + (use_mm_prefix_fc ? "1" : "0");
 
   auto* lib = d.get_library("paged_attention_v2_kern");
   auto* kernel = d.get_kernel(
@@ -574,7 +605,8 @@ static void dispatch_paged_attention_v2_online(
        {&use_tq_fc,        MTL::DataType::DataTypeBool, NS::UInteger(50)},
        {&k_bits_i,         MTL::DataType::DataTypeInt,  NS::UInteger(60)},
        {&v_bits_i,         MTL::DataType::DataTypeInt,  NS::UInteger(70)},
-       {&window_q_fc,      MTL::DataType::DataTypeInt,  NS::UInteger(110)}});
+       {&window_q_fc,      MTL::DataType::DataTypeInt,  NS::UInteger(110)},
+       {&use_mm_prefix_fc, MTL::DataType::DataTypeBool, NS::UInteger(120)}});
 
   constexpr int NUM_THREADS    = 256;
   constexpr int NUM_SIMD_LANES = 32;
@@ -622,7 +654,9 @@ static void dispatch_paged_attention_v2_online(
     enc.set_threadgroup_memory_length(shmem, 0);
     bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
                             num_kv_heads, softcap, block_tables, seq_lens,
-                            cu_seqlens_q, sliding_window);
+                            cu_seqlens_q, sliding_window,
+                            mm_prefix_ranges, max_mm_ranges,
+                            mm_prefix_clamp_sw);
     enc.set_bytes(scale, 9);
     bind_turboquant();
     bind_sinks();
@@ -657,7 +691,9 @@ static void dispatch_paged_attention_v2_online(
   enc.set_threadgroup_memory_length(shmem, 0);
   bind_paged_attn_buffers(enc, tmp_out, query, key_cache, value_cache,
                           num_kv_heads, softcap, block_tables, seq_lens,
-                          cu_seqlens_q, sliding_window);
+                          cu_seqlens_q, sliding_window,
+                          mm_prefix_ranges, max_mm_ranges,
+                          mm_prefix_clamp_sw);
   enc.set_bytes(scale, 9);
   enc.set_output_array(exp_sums, 0);
   enc.set_output_array(max_logits, 1);
@@ -729,13 +765,17 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
       Stream stream, int num_kv_heads, float scale, float softcap,
       int block_size, int max_seq_len, int sliding_window,
       bool use_turboquant = false, int k_bits = 8, int v_bits = 3,
-      int window_seqlen_q = 1, bool use_sinks = false)
+      int window_seqlen_q = 1, bool use_sinks = false,
+      bool use_mm_prefix = false, int max_mm_ranges = 0,
+      int mm_prefix_clamp_sw = 1)
       : UnaryPrimitive(stream),
         num_kv_heads_(num_kv_heads), scale_(scale), softcap_(softcap),
         block_size_(block_size), max_seq_len_(max_seq_len),
         sliding_window_(sliding_window),
         use_turboquant_(use_turboquant), k_bits_(k_bits), v_bits_(v_bits),
-        window_seqlen_q_(window_seqlen_q), use_sinks_(use_sinks) {}
+        window_seqlen_q_(window_seqlen_q), use_sinks_(use_sinks),
+        use_mm_prefix_(use_mm_prefix), max_mm_ranges_(max_mm_ranges),
+        mm_prefix_clamp_sw_(mm_prefix_clamp_sw) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error(
@@ -748,12 +788,17 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
     //                 key_scale_cache, value_scale_cache, key_zero_cache, v_centroids]
     // Sinks append one array at slot 6.  TQ and sinks are mutually exclusive
     // (rejected in paged_attention_primitive_fn), so the two never collide.
+    // mm_prefix ranges always append LAST, after whichever of those is
+    // present, so its index is derived rather than fixed.
     out.set_data(allocator::malloc(out.nbytes()));
     const array* ks = use_turboquant_ ? &inputs[6] : nullptr;
     const array* vs = use_turboquant_ ? &inputs[7] : nullptr;
     const array* kz = use_turboquant_ ? &inputs[8] : nullptr;
     const array* vc = use_turboquant_ ? &inputs[9] : nullptr;
     const array* sk = use_sinks_ ? &inputs[6] : nullptr;
+    const size_t mm_idx =
+        6 + (use_turboquant_ ? 4 : 0) + (use_sinks_ ? 1 : 0);
+    const array* mm = use_mm_prefix_ ? &inputs[mm_idx] : nullptr;
     dispatch_paged_attention_v2_online(
         out,
         inputs[0],               // query
@@ -762,7 +807,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         inputs[3], inputs[4], inputs[5],  // block_tables, seq_lens, cu_seqlens_q
         block_size_, max_seq_len_, sliding_window_, window_seqlen_q_,
         stream(),
-        ks, vs, kz, vc, use_turboquant_, k_bits_, v_bits_, sk);
+        ks, vs, kz, vc, use_turboquant_, k_bits_, v_bits_, sk,
+        mm, max_mm_ranges_, mm_prefix_clamp_sw_);
   }
 
   const char* name() const override { return "PagedAttention"; }
@@ -778,7 +824,10 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         && rhs->k_bits_ == k_bits_
         && rhs->v_bits_ == v_bits_
         && rhs->window_seqlen_q_ == window_seqlen_q_
-        && rhs->use_sinks_ == use_sinks_;
+        && rhs->use_sinks_ == use_sinks_
+        && rhs->use_mm_prefix_ == use_mm_prefix_
+        && rhs->max_mm_ranges_ == max_mm_ranges_
+        && rhs->mm_prefix_clamp_sw_ == mm_prefix_clamp_sw_;
   }
 
  private:
@@ -793,6 +842,9 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
   int v_bits_;
   int window_seqlen_q_;
   bool use_sinks_;
+  bool use_mm_prefix_;
+  int max_mm_ranges_;
+  int mm_prefix_clamp_sw_;
 };
 
 static array paged_attention_primitive_fn(
@@ -808,7 +860,39 @@ static array paged_attention_primitive_fn(
     const array* key_zero_cache = nullptr,
     const array* v_centroids = nullptr,
     int v_bits = 3, int window_seqlen_q = 1,
-    const array* sinks = nullptr) {
+    const array* sinks = nullptr,
+    const array* mm_prefix_ranges = nullptr,
+    int mm_prefix_clamp_sw = 1) {
+  int max_mm_ranges = 0;
+  if (mm_prefix_ranges != nullptr) {
+    // Shape contract: [num_seqs, max_mm_ranges, 2] int32 inclusive
+    // [start, end] pairs; a pair with start >= end is a padding slot.
+    if (mm_prefix_ranges->dtype() != int32) {
+      throw std::invalid_argument(
+          "mm_prefix_ranges must be int32 (KV positions)");
+    }
+    if (mm_prefix_ranges->ndim() != 3 ||
+        mm_prefix_ranges->shape(2) != 2) {
+      throw std::invalid_argument(
+          "mm_prefix_ranges must have shape [num_seqs, max_mm_ranges, 2]");
+    }
+    const int num_seqs_from_cu =
+        static_cast<int>(cu_seqlens_q.shape(0)) - 1;
+    if (static_cast<int>(mm_prefix_ranges->shape(0)) != num_seqs_from_cu) {
+      throw std::invalid_argument(
+          "mm_prefix_ranges rows (" +
+          std::to_string(mm_prefix_ranges->shape(0)) +
+          ") must match the cu_seqlens_q segment count (" +
+          std::to_string(num_seqs_from_cu) + ")");
+    }
+    max_mm_ranges = static_cast<int>(mm_prefix_ranges->shape(1));
+    if (max_mm_ranges < 1) {
+      // A zero-width table is a caller bug; pass nullptr to disable.
+      throw std::invalid_argument(
+          "mm_prefix_ranges must carry at least one range slot; pass "
+          "mm_prefix_ranges=None to run without the bidirectional overlay");
+    }
+  }
   if (sinks != nullptr) {
     // Upstream MLX refuses the same combination
     // (mlx_lm/models/base.py: "Quantized SDPA does not support attention
@@ -902,22 +986,25 @@ static array paged_attention_primitive_fn(
       default_stream(Device::gpu),
       num_kv_heads, scale, softcap,
       block_size, max_seq_len, sliding_window,
-      use_turboquant, k_bits, v_bits, window_seqlen_q, sinks != nullptr);
+      use_turboquant, k_bits, v_bits, window_seqlen_q, sinks != nullptr,
+      mm_prefix_ranges != nullptr, max_mm_ranges, mm_prefix_clamp_sw);
+  std::vector<array> prim_inputs = {
+      query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q};
   if (use_turboquant) {
-    return array(
-        query.shape(), query.dtype(), std::move(prim),
-        {query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
-         *key_scale_cache, *value_scale_cache, *key_zero_cache, *v_centroids});
+    prim_inputs.insert(prim_inputs.end(),
+                       {*key_scale_cache, *value_scale_cache,
+                        *key_zero_cache, *v_centroids});
   }
   if (sinks != nullptr) {
-    return array(
-        query.shape(), query.dtype(), std::move(prim),
-        {query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
-         *sinks});
+    prim_inputs.push_back(*sinks);
+  }
+  // mm_prefix ranges always append last; eval_gpu derives the index the
+  // same way.
+  if (mm_prefix_ranges != nullptr) {
+    prim_inputs.push_back(*mm_prefix_ranges);
   }
   return array(
-      query.shape(), query.dtype(), std::move(prim),
-      {query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q});
+      query.shape(), query.dtype(), std::move(prim), std::move(prim_inputs));
 }
 
 // ---------------------------------------------------------------------------
@@ -1651,9 +1738,13 @@ NB_MODULE(_paged_ops, m) {
            const std::string& quant_type,
            int v_bits,
            int window_seqlen_q,
-           nb::object sinks_h) {
+           nb::object sinks_h,
+           nb::object mm_prefix_ranges_h,
+           int mm_prefix_clamp_sw) {
           const array* sk = sinks_h.is_none()
               ? nullptr : nb::inst_ptr<array>(sinks_h);
+          const array* mm = mm_prefix_ranges_h.is_none()
+              ? nullptr : nb::inst_ptr<array>(mm_prefix_ranges_h);
           const array* ks = use_turboquant
               ? nb::inst_ptr<array>(key_scale_cache_h) : nullptr;
           const array* vs = use_turboquant
@@ -1672,7 +1763,7 @@ NB_MODULE(_paged_ops, m) {
               *nb::inst_ptr<array>(cu_seqlens_q_h),
               block_size, max_seq_len, sliding_window,
               use_turboquant, quant_type, ks, vs, kz, vc, v_bits,
-              window_seqlen_q, sk);
+              window_seqlen_q, sk, mm, mm_prefix_clamp_sw);
           nb::inst_ptr<array>(out_h)->overwrite_descriptor(result);
         },
         nb::arg("query"),
@@ -1692,6 +1783,8 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("v_bits") = 3,
         nb::arg("window_seqlen_q") = 1,
         nb::arg("sinks") = nb::none(),
+        nb::arg("mm_prefix_ranges") = nb::none(),
+        nb::arg("mm_prefix_clamp_sw") = 1,
         "Paged attention primitive (read-only). Cache writes are handled "
         "by MLX-native scatter upstream.  window_seqlen_q must equal the "
         "longest cu_seqlens_q segment (validated when > 1); small "
@@ -1699,7 +1792,13 @@ NB_MODULE(_paged_ops, m) {
         "the per-token kernel's window mode.  sinks is an optional float32 "
         "array of one learned logit per query head (GPT-OSS style attention "
         "sinks); it joins the softmax denominator without contributing a "
-        "value row, and is rejected together with TurboQuant.");
+        "value row, and is rejected together with TurboQuant.  "
+        "mm_prefix_ranges is an optional int32 [num_seqs, max_mm_ranges, 2] "
+        "table of inclusive [start, end] KV-position pairs (start >= end = "
+        "padding): a query inside a range may attend to every KV inside the "
+        "same range, overriding the causal frontier (PrefixLM / Gemma 4 "
+        "bidirectional image blocks).  mm_prefix_clamp_sw keeps the "
+        "override inside the sliding window (HF Gemma 4 semantics).");
 
   m.def("gdn_linear_attention", &gdn_linear_attention_impl,
         nb::arg("q"), nb::arg("k"), nb::arg("v"),

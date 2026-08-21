@@ -851,3 +851,173 @@ class TestMmIdentifierFlowsEncoderToCallLm:
         # Placeholder rows at offsets 1, 2 carry the encoder output rows.
         assert mx.allclose(embeds[0, 1], sentinel[0]).item()
         assert mx.allclose(embeds[0, 2], sentinel[1]).item()
+
+
+class _MmPrefixAdapter(_MmAdapter):
+    """PrefixLM stub: snapshots ``ctx.mm_prefix_ranges`` at call_lm time.
+
+    The context is rebuilt per forward, so asserting after
+    ``_start_paged_forward`` returns would race teardown; the snapshot
+    captures what the attention layers actually saw.
+    """
+
+    uses_mm_prefix = True
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.seen_mm_prefix_ranges: list[Any] = []
+
+    def call_lm(self, *args: Any, **kwargs: Any) -> Any:
+        ctx = get_context()
+        self.seen_mm_prefix_ranges.append(None if ctx is None else ctx.mm_prefix_ranges)
+        return super().call_lm(*args, **kwargs)
+
+
+class TestMmPrefixRanges:
+    """Runner-side construction of PrefixLM bidirectional range tables."""
+
+    def _run(self, adapter: _MmAdapter, *, start_pos: int = 0) -> None:
+        runner = _runner(adapter)
+        features = [_feature("img-0", offset=1, length=2)]
+        runner.encoder_cache.add_request("req-0", features)
+        _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+        full = [10, 99, 99, 11, 12, 13]
+        prefill = _mm_prefill(
+            "req-0",
+            token_ids=full[start_pos:],
+            prompt_len=len(full),
+            start_pos=start_pos,
+            full_prompt=full,
+        )
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[prefill],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+
+    def test_prefix_adapter_builds_table_from_embed_span(self) -> None:
+        adapter = _MmPrefixAdapter()
+        self._run(adapter)
+        assert len(adapter.seen_mm_prefix_ranges) == 1
+        table = adapter.seen_mm_prefix_ranges[0]
+        assert table is not None
+        # One segment, one span: placeholder offset=1, length=2 -> [1, 2].
+        assert table.tolist() == [[[1, 2]]]
+
+    def test_chunk_past_the_image_gets_no_table(self) -> None:
+        # Continuation chunk [4, 6): the image span [1, 2] is entirely in
+        # the cached prefix, so every query is causal and the table stays
+        # None (keeping the kernel on its untouched causal pipeline).
+        adapter = _MmPrefixAdapter()
+        self._run(adapter, start_pos=4)
+        assert adapter.seen_mm_prefix_ranges == [None]
+
+    def test_causal_adapter_leaves_ctx_none(self) -> None:
+        adapter = _MmAdapter()  # uses_mm_prefix defaults False on the stub
+        runner = _runner(adapter)
+        features = [_feature("img-0", offset=1, length=2)]
+        runner.encoder_cache.add_request("req-0", features)
+        _put_encode(runner, "img-0", hidden_states=mx.ones((2, adapter.hidden_size)))
+        runner._spec_decode_controller.build_decode_segments = MagicMock(
+            return_value=()
+        )
+        prefill = _mm_prefill(
+            "req-0",
+            token_ids=[10, 99, 99, 11],
+            prompt_len=4,
+            full_prompt=[10, 99, 99, 11],
+        )
+        captured: list[Any] = []
+        original = adapter.call_lm
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            ctx = get_context()
+            captured.append(None if ctx is None else ctx.mm_prefix_ranges)
+            return original(*args, **kwargs)
+
+        adapter.call_lm = spy  # type: ignore[method-assign]
+        runner._start_paged_forward(
+            batch=MagicMock(),
+            prefill_reqs=[prefill],
+            decode_reqs=[],
+            scheduler_output=_scheduler_output(),
+        )
+        assert captured == [None]
+
+
+class TestBuildMmPrefixRangesHelper:
+    """Direct tests of the static table builder (no forward involved)."""
+
+    @staticmethod
+    def _meta(features: list[MultiModalFeatureSpec]) -> tuple[Any, int, list]:
+        return (mx.zeros((3, 1, 1)), 0, features)
+
+    def test_is_embed_markers_are_excluded(self) -> None:
+        import torch
+
+        from vllm_metal.v1.model_runner import MetalModelRunner
+
+        # Placeholder [1, 6] with BOI/EOI markers: embeds sit at [2, 5].
+        feature = MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier="img-0",
+            mm_position=PlaceholderRange(
+                offset=1,
+                length=6,
+                is_embed=torch.tensor([False, True, True, True, True, False]),
+            ),
+        )
+        prefill = _mm_prefill(
+            "req-0",
+            token_ids=list(range(8)),
+            prompt_len=8,
+            full_prompt=list(range(8)),
+        )
+        table = MetalModelRunner._build_mm_prefix_ranges(
+            [], [prefill], {"req-0": self._meta([feature])}
+        )
+        assert table is not None
+        assert table.tolist() == [[[2, 5]]]
+
+    def test_rows_follow_packed_order_and_pad(self) -> None:
+        from vllm_metal.v1.model_runner import MetalModelRunner
+
+        two_spans = [
+            _feature("a", offset=1, length=2),
+            _feature("b", offset=5, length=3),
+        ]
+        mm_pr = _mm_prefill(
+            "mm",
+            token_ids=list(range(10)),
+            prompt_len=10,
+            full_prompt=list(range(10)),
+        )
+        text_pr = _mm_prefill(
+            "text", token_ids=[1, 2, 3], prompt_len=3, full_prompt=[1, 2, 3]
+        )
+        decode_stub = [object()]  # one decode segment ahead of the prefills
+        table = MetalModelRunner._build_mm_prefix_ranges(
+            decode_stub,  # type: ignore[arg-type]
+            [mm_pr, text_pr],
+            {"mm": self._meta(two_spans)},
+        )
+        assert table is not None
+        # Rows: decode (padding), mm (two spans), text (padding).
+        assert table.tolist() == [
+            [[0, 0], [0, 0]],
+            [[1, 2], [5, 7]],
+            [[0, 0], [0, 0]],
+        ]
+
+    def test_all_causal_returns_none(self) -> None:
+        from vllm_metal.v1.model_runner import MetalModelRunner
+
+        text_pr = _mm_prefill(
+            "text", token_ids=[1, 2, 3], prompt_len=3, full_prompt=[1, 2, 3]
+        )
+        assert MetalModelRunner._build_mm_prefix_ranges([], [text_pr], {}) is None

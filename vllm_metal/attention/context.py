@@ -80,6 +80,20 @@ class PagedAttentionContext:
     # ``(3, 1, seg_len)`` array.  ``None`` for the whole field skips
     # per-segment handling entirely.
     segment_positions: list[Any] | None = None
+    # PrefixLM bidirectional ranges for this forward pass, or None.
+    # int32 mx.array [num_seqs, max_ranges, 2] of inclusive [start, end]
+    # KV positions (absolute, per cu_seqlens segment; (0, 0) pads).  Built
+    # by the model runner only for batches whose prefill chunk overlaps an
+    # image/video embed span; attention impls forward it to the paged
+    # kernel on sliding_attention layers only, matching upstream vLLM's
+    # Gemma 4 semantics (gemma4_mm.py clears mm_prefix_range on
+    # full-attention layers).
+    mm_prefix_ranges: Any | None = None
+    # Keep the bidirectional override inside the sliding window (HF's
+    # (causal OR blockwise) AND sliding_window; upstream vLLM's
+    # MM_PREFIX_CLAMP_SW).  Constant True for Gemma 4, the only declared
+    # prefix-LM model on this backend.
+    mm_prefix_clamp_sw: bool = True
     # Longest spec-decode verification window in this batch, or 1.  Set
     # above 1 only when every multi-token segment is a decode window (no
     # prefill segments), so the kernel dispatcher may route the batch to

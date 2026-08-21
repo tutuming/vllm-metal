@@ -30,6 +30,9 @@ class Qwen3VLMultimodalAdapter:
     """Model-owned multimodal helpers for the Qwen3-VL execution path."""
 
     forward_ready: bool = True
+
+    uses_mm_prefix: bool = False
+    """Causal image attention; no PrefixLM bidirectional spans."""
     """Runner gate for the multimodal forward path; False forces the runner
     to reject mm requests rather than invoke an incomplete adapter."""
 
