@@ -522,6 +522,10 @@ def sdpa_forward(
     cache_kv_heads = kv_cache.kv_heads_per_layer[layer_idx]
     cache_head_dim = kv_cache.head_dim_per_layer[layer_idx]
     layer_sliding_window = kv_cache.sliding_window_per_layer[layer_idx]
+    # PrefixLM bidirectional ranges apply on sliding_attention layers only
+    # (upstream vLLM's Gemma 4 semantics; full layers stay causal).
+    mm_prefix_ranges = ctx.mm_prefix_ranges if layer_sliding_window >= 0 else None
+    mm_prefix_clamp_sw = 1 if ctx.mm_prefix_clamp_sw else 0
     group_index = kv_cache.group_index_for_layer(layer_idx)
     if ctx.kv_groups is None:
         raw_slot_mapping = ctx.slot_mapping
@@ -711,6 +715,8 @@ def sdpa_forward(
             quant_type=kv_cache.k_quant,
             v_bits=kv_cache.v_bits,
             window_seqlen_q=ctx.verify_window_q,
+            mm_prefix_ranges=mm_prefix_ranges,
+            mm_prefix_clamp_sw=mm_prefix_clamp_sw,
         )
     else:
         ops.paged_attention_primitive(
@@ -729,6 +735,8 @@ def sdpa_forward(
             out,
             window_seqlen_q=ctx.verify_window_q,
             sinks=sinks,
+            mm_prefix_ranges=mm_prefix_ranges,
+            mm_prefix_clamp_sw=mm_prefix_clamp_sw,
         )
 
     # Reshape + strip padding back to actual head_dim before o_proj.

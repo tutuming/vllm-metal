@@ -1920,6 +1920,51 @@ class MetalModelRunner:
         for feature, output in zip(features_to_encode, outputs, strict=True):
             cache.encoder_outputs[feature.identifier] = output
 
+    @staticmethod
+    def _build_mm_prefix_ranges(
+        decode_segments: list[PagedDecodeSegment],
+        prefill_reqs: list[PrefillRequest],
+        mm_request_meta: dict[str, tuple[mx.array, int, list[MultiModalFeatureSpec]]],
+    ) -> mx.array | None:
+        """PrefixLM bidirectional ranges for this batch, or ``None``.
+
+        Mirrors upstream vLLM's ``compute_mm_prefix_ranges`` +
+        ``compute_mm_prefix_range_tensor`` (v1/worker/gpu/attn_utils.py):
+        one row per packed cu_seqlens segment (decode segments first, then
+        prefill chunks, matching ``ctx_segment_positions`` order), each row
+        the inclusive ``[start, end]`` KV spans of image/video embeds from
+        ``PlaceholderRange.extract_embeds_range()`` — soft tokens only,
+        BOI/EOI markers excluded via ``is_embed``.  Rows pad with (0, 0),
+        which the kernel skips as ``start >= end``.
+
+        A row only keeps spans that intersect its chunk's query window:
+        queries outside every span attend causally anyway, and returning
+        ``None`` for an all-empty table keeps the kernel on its untouched
+        causal pipeline (the overlay widens the KV read bounds).
+        """
+        rows: list[list[tuple[int, int]]] = [[] for _ in decode_segments]
+        any_span = False
+        for pr in prefill_reqs:
+            spans: list[tuple[int, int]] = []
+            meta = mm_request_meta.get(pr.req_id)
+            if meta is not None:
+                chunk_start = pr.start_pos
+                chunk_end = pr.start_pos + len(pr.token_ids)
+                for feature in meta[2]:
+                    if feature.modality not in ("image", "video"):
+                        continue
+                    for start, end in feature.mm_position.extract_embeds_range():
+                        if end < chunk_start or start >= chunk_end:
+                            continue
+                        spans.append((int(start), int(end)))
+            rows.append(spans)
+            any_span = any_span or bool(spans)
+        if not any_span:
+            return None
+        max_ranges = max(len(r) for r in rows)
+        table = [row + [(0, 0)] * (max_ranges - len(row)) for row in rows]
+        return mx.array(table, dtype=mx.int32)
+
     def _run_mm_paged_forward(
         self,
         input_ids: mx.array,
@@ -2126,6 +2171,10 @@ class MetalModelRunner:
         ctx = get_context()
         if ctx is not None:
             ctx.segment_positions = ctx_segment_positions
+            if getattr(adapter, "uses_mm_prefix", False):
+                ctx.mm_prefix_ranges = self._build_mm_prefix_ranges(
+                    decode_segments, prefill_reqs, mm_request_meta
+                )
 
         mm_prefill_deltas = {
             req_id: int(meta[1]) for req_id, meta in mm_request_meta.items()

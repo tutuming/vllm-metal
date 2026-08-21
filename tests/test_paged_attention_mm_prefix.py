@@ -155,8 +155,15 @@ def _case(
     )
     scale = head_size**-0.5
     out = _run_kernel(
-        query, key_cache, value_cache, num_kv_heads, scale, kv_len,
-        sliding_window, mm, clamp_sw,
+        query,
+        key_cache,
+        value_cache,
+        num_kv_heads,
+        scale,
+        kv_len,
+        sliding_window,
+        mm,
+        clamp_sw,
     )
     flat_k = key_cache.reshape(-1, num_kv_heads, head_size)[:kv_len]
     flat_v = value_cache.reshape(-1, num_kv_heads, head_size)[:kv_len]
@@ -193,7 +200,10 @@ class TestTiledPrefill:
     @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
     def test_multiple_ranges_and_padding_slots(self, dtype):
         out, ref = _case(
-            ctx=0, q_len=96, ranges=[(4, 20), (40, 70)], pad_slots=3,
+            ctx=0,
+            q_len=96,
+            ranges=[(4, 20), (40, 70)],
+            pad_slots=3,
             dtype=dtype,
         )
         _assert_close(out, ref, dtype)
@@ -204,8 +214,12 @@ class TestTiledPrefill:
         # window (Gemma 4 / HF), no-clamp lets it punch through (upstream
         # default).  Both must match the reference built the same way.
         out, ref = _case(
-            ctx=0, q_len=96, ranges=[(8, 88)], sliding_window=32,
-            clamp_sw=clamp_sw, dtype=mx.float16,
+            ctx=0,
+            q_len=96,
+            ranges=[(8, 88)],
+            sliding_window=32,
+            clamp_sw=clamp_sw,
+            dtype=mx.float16,
         )
         _assert_close(out, ref, mx.float16)
 
@@ -218,9 +232,7 @@ class TestTiledPrefill:
 
     def test_all_padding_table_matches_causal(self):
         # A table with only padding slots must be exactly causal.
-        on, _ = _case(
-            ctx=0, q_len=64, ranges=[(0, 0)], pad_slots=2, dtype=mx.float16
-        )
+        on, _ = _case(ctx=0, q_len=64, ranges=[(0, 0)], pad_slots=2, dtype=mx.float16)
         off, _ = _case(ctx=0, q_len=64, ranges=[], dtype=mx.float16)
         assert float(mx.abs(on - off).max()) == 0.0
 
@@ -234,7 +246,10 @@ class TestPerTokenFallback:
 
     def test_sliding_window_clamp_fp32(self):
         out, ref = _case(
-            ctx=0, q_len=64, ranges=[(4, 60)], sliding_window=24,
+            ctx=0,
+            q_len=64,
+            ranges=[(4, 60)],
+            sliding_window=24,
             dtype=mx.float32,
         )
         _assert_close(out, ref, mx.float32)
@@ -278,11 +293,19 @@ class TestValidation:
         cache = mx.random.normal(shape=(1, BLOCK_SIZE, 2, 128)).astype(mx.float32)
         out = mx.array(0)
         get_ops().paged_attention_primitive(
-            query, cache, cache, 2, 0.1, 0.0,
+            query,
+            cache,
+            cache,
+            2,
+            0.1,
+            0.0,
             mx.array([[0]], dtype=mx.int32),
             mx.array([1], dtype=mx.int32),
             mx.array([0, 1], dtype=mx.int32),
-            BLOCK_SIZE, 1, -1, out,
+            BLOCK_SIZE,
+            1,
+            -1,
+            out,
             mm_prefix_ranges=mm,
         )
         mx.eval(out)

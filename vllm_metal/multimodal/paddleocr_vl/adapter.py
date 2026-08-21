@@ -27,6 +27,9 @@ class PaddleOCRVLMultimodalAdapter:
 
     forward_ready: bool = True
 
+    uses_mm_prefix: bool = False
+    """Causal image attention; no PrefixLM bidirectional spans."""
+
     requires_explicit_positions: bool = True
     """The LM precomputes (cos, sin) from model-level position state; the
     paged text path would re-derive positions from zero-offset caches
