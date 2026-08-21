@@ -801,6 +801,38 @@ constant int v_bits [[function_constant(70)]];  // V quantization bit width (def
 // is read once and shared across those rows (spec-decode verification).
 constant int window_q [[function_constant(110)]];
 
+// PrefixLM / multimodal bidirectional attention (Gemma 4 image blocks).
+// When enabled, buffer(28) carries [num_seqs, max_mm_ranges, 2] int32
+// inclusive [start, end] KV-position pairs; a pair with start >= end is
+// padding.  A query whose absolute position falls inside a range may attend
+// to every KV position inside the same range, overriding the causal
+// frontier.  Port of upstream vLLM's compute_kv_seq_mask
+// (vllm/v1/attention/ops/triton_attention_helpers.py); mm_prefix_clamp_sw
+// mirrors MM_PREFIX_CLAMP_SW there — Gemma 4 keeps the override inside the
+// sliding window, matching HF's (causal OR blockwise) AND sliding_window.
+constant bool use_mm_prefix [[function_constant(120)]];
+
+inline bool mm_prefix_allows(const device int32_t *ranges, int seq_idx,
+                             int max_mm_ranges, int clamp_sw, int q_abs_pos,
+                             int kv_pos, int sliding_window) {
+  const device int32_t *pair = ranges + seq_idx * max_mm_ranges * 2;
+  for (int i = 0; i < max_mm_ranges; i++) {
+    const int start = pair[2 * i];
+    const int end = pair[2 * i + 1];
+    if (start >= end) continue;  // padding slot
+    if (q_abs_pos < start || q_abs_pos > end) continue;
+    if (kv_pos < start || kv_pos > end) continue;
+    // Clamp variant: the override must stay inside the sliding window
+    // (future KV passes trivially: q_abs_pos - kv_pos is negative).
+    if (clamp_sw != 0 && sliding_window >= 0 &&
+        (q_abs_pos - kv_pos) >= sliding_window) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 // Query rows per threadgroup in window mode.  Fixed at 2: the per-row
 // (m, l, O) register state scales with this, and measured on M2 Ultra the
 // occupancy cliff sits right above 2 rows — 2 rows/threadgroup runs at
@@ -863,6 +895,12 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     [[buffer(26), function_constant(use_turboquant)]], // [num_blocks, block_size, num_kv_heads, head_size/32]
     const device float *v_centroids
     [[buffer(27), function_constant(use_turboquant)]], // [2^v_bits] Lloyd-Max centroids for V
+    device const int32_t *mm_prefix_ranges
+    [[buffer(28), function_constant(use_mm_prefix)]], // [num_seqs, max_mm_ranges, 2]
+    const constant int &max_mm_ranges
+    [[buffer(29), function_constant(use_mm_prefix)]],
+    const constant int &mm_prefix_clamp_sw
+    [[buffer(30), function_constant(use_mm_prefix)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -911,9 +949,13 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
   // Per-token mode has exactly one row (r == 0) at q_pos_in_seq; window mode
   // rows r = 0..num_rows-1 sit at consecutive positions from q_pos_in_seq.
   const int effective_context_len = (int)context_len - q_len + q_pos_in_seq + 1;
-  // Widest causal range any row of this threadgroup attends to.
+  // Widest causal range any row of this threadgroup attends to.  With
+  // mm_prefix a bidirectional range can extend past the causal frontier;
+  // read the full sequence and let the per-element mask decide (the same
+  // choice upstream's Triton launcher makes when USE_MM_PREFIX is set).
   const int max_row_context_len =
-      effective_context_len + (WINDOW_MODE ? num_rows - 1 : 0);
+      use_mm_prefix ? (int)context_len
+                    : effective_context_len + (WINDOW_MODE ? num_rows - 1 : 0);
   if (max_row_context_len <= 0) {
     // No KV tokens to attend to. Caller guarantees out is zero-initialized.
     return;
@@ -1131,6 +1173,14 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
         if (sliding_window >= 0) {
           mask = mask || (token_idx < effective_context_len - sliding_window);
         }
+        // PrefixLM: a query inside a multimodal range may attend to every
+        // KV inside the same range (see mm_prefix_allows).
+        if (use_mm_prefix && mask) {
+          mask = !mm_prefix_allows(mm_prefix_ranges, seq_idx, max_mm_ranges,
+                                   mm_prefix_clamp_sw,
+                                   effective_context_len - 1, token_idx,
+                                   sliding_window);
+        }
         // Fold the softmax base change into the score: storing qk * log2(e) lets
         // every downstream `exp(s - m)` become `exp2(s - m)` (1-instruction on
         // Apple GPUs). m, l, max_logits, exp_sums all live in log2 space from
@@ -1151,8 +1201,13 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
     // but for V accumulation ALL lanes need the weights, so we broadcast).
     // Valid tokens in this block:
     const int block_start_token = block_idx * BLOCK_SIZE;
-    const int block_valid_tokens =
-        MIN(BLOCK_SIZE, effective_context_len - block_start_token);
+    // With mm_prefix the score phase writes past the causal frontier, so
+    // the softmax/V phases must read the whole written block; masked slots
+    // hold -FLT_MAX and contribute zero.  Bounded by context_len: slots
+    // past it were never written.
+    const int block_valid_tokens = use_mm_prefix
+        ? MIN(BLOCK_SIZE, (int)context_len - block_start_token)
+        : MIN(BLOCK_SIZE, effective_context_len - block_start_token);
 
     // Find max score in this block (all lanes participate for speed).
     float block_max = -FLT_MAX;
@@ -1587,6 +1642,13 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
           if (sliding_window >= 0) {
             mask = mask || (token_idx < row_context_len - sliding_window);
           }
+          // PrefixLM: same override as the per-token path, at this row's
+          // own absolute position.
+          if (use_mm_prefix && mask) {
+            mask = !mm_prefix_allows(mm_prefix_ranges, seq_idx, max_mm_ranges,
+                                     mm_prefix_clamp_sw, row_context_len - 1,
+                                     token_idx, sliding_window);
+          }
           // Fold the softmax base change into the score: storing qk * log2(e)
           // lets every downstream `exp(s - m)` become `exp2(s - m)`
           // (1-instruction on Apple GPUs). m, l, max_logits, exp_sums all live
@@ -1618,8 +1680,11 @@ template <typename T, typename K_CACHE_T, typename V_CACHE_T, int HEAD_SIZE, int
       // matches a per-token dispatch that never visits the block (without
       // the skip, an all-masked block would clamp the row's running max
       // from -FLT_MAX to 0).
-      const int block_valid_tokens =
-          MIN(BLOCK_SIZE, effective_context_len + r - block_start_token);
+      // Same mm_prefix extension as the per-token phase above: read every
+      // written slot of the block, not just up to this row's frontier.
+      const int block_valid_tokens = use_mm_prefix
+          ? MIN(BLOCK_SIZE, (int)context_len - block_start_token)
+          : MIN(BLOCK_SIZE, effective_context_len + r - block_start_token);
       if (block_valid_tokens <= 0) continue;
 
       // Find max score in this block (all lanes participate for speed).
@@ -2194,6 +2259,12 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
       [[buffer(26), function_constant(use_turboquant)]],                       \
       const device float *v_centroids                                          \
       [[buffer(27), function_constant(use_turboquant)]],                       \
+      device const int32_t *mm_prefix_ranges                                   \
+      [[buffer(28), function_constant(use_mm_prefix)]],                        \
+      const constant int &max_mm_ranges                                        \
+      [[buffer(29), function_constant(use_mm_prefix)]],                        \
+      const constant int &mm_prefix_clamp_sw                                   \
+      [[buffer(30), function_constant(use_mm_prefix)]],                        \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
       uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \

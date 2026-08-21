@@ -14,7 +14,7 @@ Key contracts:
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
-from typing import Any, Literal, NamedTuple, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
 import mlx.core as mx
 import numpy as np
@@ -124,6 +124,13 @@ from vllm_metal.v1.spec_decode import (
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
+if TYPE_CHECKING:
+    # Kept out of the runtime import graph: draft_model_proposer.py pulls in
+    # mlx_lm's model loader at module scope, which should only load when
+    # draft_model speculative decoding is actually configured (see the lazy
+    # runtime import in __init__ and in install_drafter).
+    from vllm_metal.v1.draft_model_proposer import DraftDims
+
 logger = init_logger(__name__)
 
 
@@ -181,6 +188,12 @@ class RequestState:
     # Decode reconstructs M-RoPE positions as
     # ``len(token_ids) - 1 + mrope_position_delta``; ``None`` for text-only.
     mrope_position_delta: int | None = None
+    # Scheduler-reconciled prefix-cache-hit boundary (the same value used to
+    # resume the target's own paged prefill, see `_add_new_requests`).
+    # DraftModelProposer reuses this as the committed-KV group's ingest
+    # boundary instead of self-tracking it, so a cache hit shared across
+    # requests skips re-ingest for the draft's KV too (#482).
+    num_computed_tokens: int = 0
 
 
 class PrefillRequest(NamedTuple):
@@ -349,6 +362,16 @@ class MetalModelRunner:
         self._multimodal_adapter: MultimodalRuntimeAdapter | None = None
         self._gemma4_mtp_assistant: Gemma4MTPAssistantRuntime | None = None
         self._drafter: MetalProposer | None = None
+        # Resolved eagerly (config-only, no weights) so `ModelCachePolicy`
+        # can size a scheduler-visible KV-cache group for the draft model
+        # before `determine_available_memory()`/`get_kv_cache_spec()` run.
+        # The draft's MLX weights load later, in `install_drafter`.
+        self._draft_dims: DraftDims | None = None
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.uses_draft_model():
+            from vllm_metal.v1.draft_model_proposer import resolve_draft_dims
+
+            self._draft_dims = resolve_draft_dims(spec, vllm_config.parallel_config)
         self.encoder_cache: EncoderCache | None = None
 
         # Request state cache for incremental decoding
@@ -748,6 +771,14 @@ class MetalModelRunner:
         """Bytes for one request's linear attention state across all GDN layers."""
         return self._cache_policy.linear_cache_bytes_per_slot()
 
+    def draft_scratch_reserve_blocks(self) -> int:
+        """Blocks reserved for the draft model's speculative lookahead tail."""
+        return self._cache_policy.draft_scratch_reserve_blocks()
+
+    def draft_scratch_reserve_bytes(self) -> int:
+        """Bytes held out of the KV budget for the draft's scratch tail."""
+        return self._cache_policy.draft_scratch_reserve_bytes()
+
     def profile_run(self) -> int:
         """Measure MLX buffer-cache footprint of one forward pass and cap the allocator.
 
@@ -869,24 +900,24 @@ class MetalModelRunner:
         elif spec.uses_draft_model():
             from vllm_metal.v1.draft_model_proposer import DraftModelProposer
 
+            # `num_blocks` is the scheduler-visible committed-KV capacity for
+            # the draft group (see cache_policy._draft_layer_specs); the
+            # physical backend needs `scratch_reserve_blocks` on top of that
+            # for the speculative lookahead tail, which the scheduler never
+            # sees or assigns (see draft_scratch_reserve_blocks). The KV
+            # budget already reserved this many blocks' worth of bytes off
+            # the top (WorkerCachePlanner._paged_attention_plan), so this is
+            # guaranteed to fit.
             self._drafter = DraftModelProposer.build(
                 speculative_config=spec,
+                parallel_config=self.vllm_config.parallel_config,
                 controller=self._spec_decode_controller,
                 extract_logits=self._model_adapter.extract_logits,
-                num_blocks=num_blocks,
+                committed_num_blocks=num_blocks,
+                scratch_reserve_blocks=self.draft_scratch_reserve_blocks(),
                 block_size=block_size,
                 dtype=self.kv_cache_dtype,
             )
-            max_num_seqs = self.scheduler_config.max_num_seqs
-            extra_per_req = (spec.num_speculative_tokens + block_size - 1) // block_size
-            if num_blocks < max_num_seqs * extra_per_req:
-                raise ValueError(
-                    f"Draft KV cache too small: {num_blocks} blocks cannot "
-                    f"support {max_num_seqs} concurrent requests each needing "
-                    f"{extra_per_req} extra block(s) for "
-                    f"{spec.num_speculative_tokens} speculative tokens. "
-                    "Raise VLLM_METAL_MEMORY_FRACTION or lower --max-num-seqs."
-                )
         elif spec.method == "ngram":
             from vllm_metal.v1.ngram_proposer import NgramProposer
 
@@ -1683,6 +1714,7 @@ class MetalModelRunner:
                     block_ids=prefill.block_ids,
                     lora_id=prefill.lora_id,
                     mrope_position_delta=mm_delta,
+                    num_computed_tokens=prefill.start_pos,
                 )
                 continue
 
@@ -1887,6 +1919,51 @@ class MetalModelRunner:
             )
         for feature, output in zip(features_to_encode, outputs, strict=True):
             cache.encoder_outputs[feature.identifier] = output
+
+    @staticmethod
+    def _build_mm_prefix_ranges(
+        decode_segments: list[PagedDecodeSegment],
+        prefill_reqs: list[PrefillRequest],
+        mm_request_meta: dict[str, tuple[mx.array, int, list[MultiModalFeatureSpec]]],
+    ) -> mx.array | None:
+        """PrefixLM bidirectional ranges for this batch, or ``None``.
+
+        Mirrors upstream vLLM's ``compute_mm_prefix_ranges`` +
+        ``compute_mm_prefix_range_tensor`` (v1/worker/gpu/attn_utils.py):
+        one row per packed cu_seqlens segment (decode segments first, then
+        prefill chunks, matching ``ctx_segment_positions`` order), each row
+        the inclusive ``[start, end]`` KV spans of image/video embeds from
+        ``PlaceholderRange.extract_embeds_range()`` — soft tokens only,
+        BOI/EOI markers excluded via ``is_embed``.  Rows pad with (0, 0),
+        which the kernel skips as ``start >= end``.
+
+        A row only keeps spans that intersect its chunk's query window:
+        queries outside every span attend causally anyway, and returning
+        ``None`` for an all-empty table keeps the kernel on its untouched
+        causal pipeline (the overlay widens the KV read bounds).
+        """
+        rows: list[list[tuple[int, int]]] = [[] for _ in decode_segments]
+        any_span = False
+        for pr in prefill_reqs:
+            spans: list[tuple[int, int]] = []
+            meta = mm_request_meta.get(pr.req_id)
+            if meta is not None:
+                chunk_start = pr.start_pos
+                chunk_end = pr.start_pos + len(pr.token_ids)
+                for feature in meta[2]:
+                    if feature.modality not in ("image", "video"):
+                        continue
+                    for start, end in feature.mm_position.extract_embeds_range():
+                        if end < chunk_start or start >= chunk_end:
+                            continue
+                        spans.append((int(start), int(end)))
+            rows.append(spans)
+            any_span = any_span or bool(spans)
+        if not any_span:
+            return None
+        max_ranges = max(len(r) for r in rows)
+        table = [row + [(0, 0)] * (max_ranges - len(row)) for row in rows]
+        return mx.array(table, dtype=mx.int32)
 
     def _run_mm_paged_forward(
         self,
@@ -2130,6 +2207,10 @@ class MetalModelRunner:
         ctx = get_context()
         if ctx is not None:
             ctx.segment_positions = ctx_segment_positions
+            if getattr(adapter, "uses_mm_prefix", False):
+                ctx.mm_prefix_ranges = self._build_mm_prefix_ranges(
+                    decode_segments, prefill_reqs, mm_request_meta
+                )
 
         mm_prefill_deltas = {
             req_id: int(meta[1]) for req_id, meta in mm_request_meta.items()
@@ -2224,6 +2305,7 @@ class MetalModelRunner:
                         generated_tokens=0,
                         block_ids=sched_block_ids,
                         lora_id=lora_id,
+                        num_computed_tokens=computed_tokens,
                     )
                 continue
 

@@ -132,6 +132,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
     device const int32_t *cu_seqlens_q [[buffer(19)]],
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],
+    device const int32_t *mm_prefix_ranges
+    [[buffer(28), function_constant(use_mm_prefix)]], // [num_seqs, max_mm_ranges, 2]
+    const constant int &max_mm_ranges
+    [[buffer(29), function_constant(use_mm_prefix)]],
+    const constant int &mm_prefix_clamp_sw
+    [[buffer(30), function_constant(use_mm_prefix)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint3 tgpg [[threadgroups_per_grid]],
@@ -258,8 +264,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
     const int tile_start = tile_idx * TILE_KV;
 
     // Causal skip: if the entire tile is beyond the maximum q_abs_pos this
-    // threadgroup will produce, we can stop.
-    if (tile_start > context_len + q_pos_start + valid_q - 1) break;
+    // threadgroup will produce, we can stop.  Not with mm_prefix: a
+    // bidirectional range can sit past the causal frontier, so read the
+    // full sequence and let the per-element mask decide.
+    if (!use_mm_prefix && tile_start > context_len + q_pos_start + valid_q - 1)
+      break;
 
     // ─ Load K AND V cooperatively (paged, fused, wide-vectorized) ────
     // Both K_smem and V_smem are filled in the same loop:
@@ -384,11 +393,20 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
             s = softcapping * precise::tanh(s_orig / softcapping) * M_LOG2E_F;
           }
           int kv_pos = tile_start + k * 8 + fn + jj;
-          bool masked = row_masked
-                        || (kv_pos > q_abs_pos)
-                        || (kv_pos >= seq_len);
+          // Padding rows / unwritten KV slots stay masked unconditionally —
+          // the mm_prefix override below may only cancel the causal and
+          // sliding-window components.
+          const bool hard_masked = row_masked || (kv_pos >= seq_len);
+          bool masked = hard_masked || (kv_pos > q_abs_pos);
           if (sliding_window >= 0)
             masked = masked || (kv_pos < q_abs_pos + 1 - sliding_window);
+          // PrefixLM: a query inside a multimodal range may attend to every
+          // KV inside the same range (see mm_prefix_allows).
+          if (use_mm_prefix && masked && !hard_masked) {
+            masked = !mm_prefix_allows(mm_prefix_ranges, seq_idx, max_mm_ranges,
+                                       mm_prefix_clamp_sw, q_abs_pos, kv_pos,
+                                       sliding_window);
+          }
           Sreg[k][jj] = masked ? -INFINITY : s;
         }
       }
@@ -551,6 +569,12 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE,
       device const int32_t *cu_seqlens_q [[buffer(19)]],                       \
       const constant int &num_seqs [[buffer(20)]],                             \
       const constant int &sliding_window [[buffer(21)]],                       \
+      device const int32_t *mm_prefix_ranges                                   \
+      [[buffer(28), function_constant(use_mm_prefix)]],                        \
+      const constant int &max_mm_ranges                                        \
+      [[buffer(29), function_constant(use_mm_prefix)]],                        \
+      const constant int &mm_prefix_clamp_sw                                   \
+      [[buffer(30), function_constant(use_mm_prefix)]],                        \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 tgp [[threadgroup_position_in_grid]],                              \
       uint3 tgpg [[threadgroups_per_grid]],                                    \

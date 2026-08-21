@@ -64,6 +64,17 @@ class MultimodalRuntimeAdapter(Protocol):
     ``position_ids`` argument.
     """
 
+    uses_mm_prefix: bool
+    """Whether image/video embed spans attend bidirectionally (PrefixLM).
+
+    True for checkpoints declaring ``use_bidirectional_attention="vision"``
+    (Gemma 4 26B/31B and the unified 12B).  The runner then builds
+    ``ctx.mm_prefix_ranges`` from the batch's embed spans, and the paged
+    kernel lets a query inside a span attend to every KV inside the same
+    span on sliding_attention layers — upstream vLLM's ``is_mm_prefix_lm``
+    / ``mm_prefix_range`` semantics.
+    """
+
     requires_explicit_positions: bool
     """Whether text-only batches must also run the multimodal forward.
 
